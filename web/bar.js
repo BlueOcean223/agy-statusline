@@ -10,9 +10,16 @@
   const BAR = 'agy-statusline-bar';
   const TIP = 'agy-statusline-tip';
   const INPUT = '[data-testid="agent-input-box"]';
-  // The main pane's ancestor carries data-cascade-id; a subagent tab keeps it on a nearby sibling.
-  // Sidebar rows also carry data-cascade-id, so only these two elements are trusted.
-  const PANE = '[data-testid="conversation-view"][data-cascade-id], [data-testid="subagent-tab-conversation"][data-cascade-id]';
+  // Maximized side panels (2.36+) host a floating composer overlay with its own live status shelf;
+  // it sits outside any conversation-view, so skip mounting a transparent bar over maximized content.
+  const FLOATING_COMPOSER = '[data-testid="aux-pane-floating-composer"]';
+  // Side-panel conversation tabs (subagents and /btw side questions) keep data-cascade-id on a
+  // sibling of their composer rather than an ancestor, scoped inside a tab content wrapper.
+  const SIDE_PANE_CONV =
+    '[data-testid="subagent-tab-conversation"][data-cascade-id], [data-testid="side-question-tab-conversation"][data-cascade-id]';
+  const SIDE_PANE_SCOPE = '[data-testid="subagent-tab-content"], [data-testid="side-question-tab-content"]';
+  // Sidebar rows also carry data-cascade-id, so only conversation panes are trusted.
+  const PANE = '[data-testid="conversation-view"][data-cascade-id], ' + SIDE_PANE_CONV;
   const UUID = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/;
 
   let data = null;
@@ -523,15 +530,31 @@
   const selectedModel = (box) => {
     const t = (box && box.querySelector('[data-testid="model-selector-trigger"]')) ||
       document.querySelector('[data-testid="model-selector-trigger"]');
-    return t ? t.textContent.trim() : '';
+    if (!t) return '';
+    // Prefer data-model-label (2.36+): textContent also includes Material Symbol ligatures
+    // such as "warning" / "speed" / "speed_2" when quota is low or context is expensive.
+    const label = (t.getAttribute('data-model-label') || '').trim();
+    if (label) return label;
+    const primary = t.querySelector(':scope > span:not(.google-symbols)');
+    return ((primary ? primary.textContent : t.textContent) || '').trim();
   };
   const homeQuota = (sel) => {
     const groups = (data && data.quotaGroups) || [];
+    const s = String(sel || '').toLowerCase();
     let best = null, bestLen = 0;
-    for (const g of groups) {
-      const names = String(g.models || '').replace(/^[^:]*:/, '').split(',').map((s) => s.trim()).filter(Boolean);
-      for (const n of names) {
-        if (sel.startsWith(n) && n.length > bestLen) { best = g; bestLen = n.length; }
+    if (s) {
+      for (const g of groups) {
+        const names = String(g.models || '').replace(/^[^:]*:/, '').split(',').map((x) => x.trim()).filter(Boolean);
+        for (const n of names) {
+          if (s.includes(n.toLowerCase()) && n.length > bestLen) { best = g; bestLen = n.length; }
+        }
+      }
+      if (!best) {
+        const is3p = /(claude|opus|sonnet|haiku|gpt)/.test(s);
+        best = groups.find((g) => {
+          const gn = String(g.name || '').toLowerCase();
+          return is3p ? /(claude|gpt|3p|third)/.test(gn) : gn.includes('gemini');
+        }) || null;
       }
     }
     const g = best || groups[0];
@@ -615,8 +638,10 @@
     if (own) return own.getAttribute('data-cascade-id');
     let e = box.parentElement;
     for (let i = 0; i < 8 && e; i++, e = e.parentElement) {
-      const d = e.querySelector('[data-testid="subagent-tab-conversation"][data-cascade-id]');
+      const d = e.querySelector(SIDE_PANE_CONV);
       if (d) return d.getAttribute('data-cascade-id');
+      // Don't cross out of a side-panel tab into another tab's conversation (e.g. empty /btw tab).
+      if (e.matches && e.matches(SIDE_PANE_SCOPE)) return null;
     }
     if (inputCount !== 1) return null;
     const m = UUID.exec(location.pathname);
@@ -712,8 +737,15 @@ ${PAL_CSS}
   };
 
   const bars = () => {
-    const boxes = document.querySelectorAll(INPUT);
-    return Array.from(boxes).map((box) => {
+    const boxes = Array.from(document.querySelectorAll(INPUT)).filter((box) => {
+      if (box.closest(FLOATING_COMPOSER)) {
+        const prev = box.previousElementSibling;
+        if (prev && prev.classList.contains(BAR)) prev.remove();
+        return false;
+      }
+      return true;
+    });
+    return boxes.map((box) => {
       let bar = box.previousElementSibling;
       if (!bar || !bar.classList.contains(BAR)) {
         bar = el('div', BAR);

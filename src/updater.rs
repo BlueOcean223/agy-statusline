@@ -945,4 +945,14 @@ mod tests {
             format!("https://raw.githubusercontent.com/ncdeng/agy-zh-pack/{sha}/")
         );
     }
+
+    #[test]
+    fn bundled_i18n_dict_and_rules_are_valid() {
+        let dict = validate_dict(BUNDLED_DICT).expect("bundled dict should be valid");
+        assert!(dict.len() >= MIN_DICT_ENTRIES);
+        let raw_rules: Vec<(String, String)> =
+            serde_json::from_str(include_str!("../i18n/zh-CN.rules.json")).expect("bundled rules JSON");
+        let valid_rules = validate_rules(include_str!("../i18n/zh-CN.rules.json")).expect("bundled rules valid");
+        assert_eq!(valid_rules.len(), raw_rules.len(), "every bundled regex rule should compile");
+    }
 }
