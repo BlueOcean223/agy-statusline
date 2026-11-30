@@ -182,12 +182,14 @@ pub struct ConvMeta {
 }
 
 /// All calls of desktop conversation `id`, plus what the database says about the conversation.
-/// The calls are undated (`at_ms == 0`): the live engine dates them from the transcript, as it does
-/// the language_server's records.
+/// Calls are pre-dated from the database's `steps` table (1s resolution) so copied `/btw` or fork
+/// prefixes keep their original timestamps even if `transcript.jsonl` omits them; the live engine
+/// refines timestamps to ms precision and adds turn labels when the transcript is read.
 pub fn read(app_data: &Path, id: &str, sig: DbSig) -> Result<(Vec<Call>, ConvMeta), String> {
     let conn = open(&db_path(app_data, id)).map_err(|e| format!("{id}.db: {e}"))?;
-    let calls =
-        calls_from(&conn, id, crate::call::DESKTOP, None, OnStepError::Fail).map_err(|e| format!("{id}.db: {e}"))?;
+    let times = StepTimes::read(&conn);
+    let calls = calls_from(&conn, id, crate::call::DESKTOP, Some(&times), OnStepError::Fail)
+        .map_err(|e| format!("{id}.db: {e}"))?;
     let step_count = conn.query_row("SELECT COUNT(*) FROM steps", [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0);
     let meta: Option<Vec<u8>> =
         conn.query_row("SELECT data FROM trajectory_metadata_blob LIMIT 1", [], |r| r.get(0)).ok().flatten();
@@ -195,6 +197,16 @@ pub fn read(app_data: &Path, id: &str, sig: DbSig) -> Result<(Vec<Call>, ConvMet
     out.step_count = step_count as u64;
     out.modified_ms = sig.mtime_ms;
     Ok((calls, out))
+}
+
+/// Reads step creation timestamps (`step_index -> Unix ms`) from `<id>.db`'s `steps` table.
+/// Used off-lock as a fallback when a live conversation (such as a `/btw` side question or fork)
+/// has undated calls whose steps are not present in `transcript.jsonl`.
+pub fn read_step_times(app_data: &Path, id: &str) -> HashMap<u64, i64> {
+    let Ok(conn) = open(&db_path(app_data, id)) else {
+        return HashMap::new();
+    };
+    StepTimes::read(&conn).by_step
 }
 
 /// One call per generator row, in language_server order (row `idx`), so index `i` here is record
@@ -328,6 +340,7 @@ fn call_from_pb(data: &[u8]) -> Call {
         stream_ms: pb_bytes(cm, 12).and_then(pb_duration_ms),
         steps,
         response_id: str_field(usage, 11),
+        execution_id: str_field(data, 4),
         ..Default::default()
     }
 }

@@ -3,7 +3,7 @@
 //! and adds up today's totals once. (Today's totals keep their own per-conversation cache across
 //! requests; see `Engine::today_totals`.)
 
-use super::{Clock, Engine, LiveCall, MAX_SUBS, parse_ts};
+use super::{CallOwners, Clock, Engine, LiveCall, MAX_SUBS, parse_ts};
 use crate::config::{BarLook, BarSegments, Config, OnlinePrices};
 use crate::git::GitInfo;
 use crate::miss::{MissInfo, miss_scan};
@@ -37,6 +37,7 @@ pub(super) struct ViewReq<'a> {
     cfg: &'a Config,
     pricer: Pricer,
     clock: Clock,
+    owners: CallOwners<'a>,
     calls: RefCell<HashMap<String, Rc<[Priced<'a>]>>>,
     misses: RefCell<HashMap<String, Rc<[Option<MissInfo>]>>>,
     today: OnceCell<TodayTotals>,
@@ -49,23 +50,26 @@ impl<'a> ViewReq<'a> {
             cfg,
             pricer: Pricer::new(&cfg.models, online, clock.now),
             clock,
+            owners: CallOwners::build(eng),
             calls: RefCell::default(),
             misses: RefCell::default(),
             today: OnceCell::new(),
         }
     }
 
-    /// `id`'s calls with usage, in order, with their costs.
+    /// `id`'s own calls with usage, in order, with their costs (excluding any inherited prefix
+    /// copied from a parent conversation when `/btw` or Fork created `id`).
     pub fn calls(&self, id: &str) -> Rc<[Priced<'a>]> {
         if let Some(c) = self.calls.borrow().get(id) {
             return c.clone();
         }
         let eng: &'a Engine = self.eng;
+        let start = eng.own_start_with(&self.owners, id);
         let priced: Rc<[Priced<'a>]> = eng
             .convs
             .get(id)
             .into_iter()
-            .flat_map(|conv| conv.usage_calls())
+            .flat_map(|conv| conv.usage_calls_from(start))
             .map(|call| Priced { call, cost: self.pricer.call_cost(call) })
             .collect();
         self.calls.borrow_mut().insert(id.to_string(), priced.clone());

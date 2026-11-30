@@ -110,6 +110,9 @@ pub(super) struct ConvPlan {
     subs: Vec<SubReq>,
     /// Transcripts to read, each from where its conversation has read up to.
     transcripts: Vec<(String, ReadPos)>,
+    /// Conversations needing a one-shot SQLite `steps` timestamp fallback off-lock (e.g. `/btw`
+    /// or Fork copies whose inherited steps are absent from `transcript.jsonl`).
+    step_times: Vec<String>,
     git: Vec<String>,
     /// Kept for `apply_convs`: what the bar/panel shows and what today's cost needs. `None` for a
     /// side-panel load, which only adds conversations: it neither evicts nor reports errors.
@@ -120,6 +123,7 @@ pub(super) struct ConvFetched {
     convs: Vec<(ConvReq, Result<ConvData, String>)>,
     subs: Vec<(SubReq, Option<Value>)>,
     transcripts: Vec<(String, TranscriptChunk)>,
+    step_times: Vec<(String, HashMap<u64, i64>)>,
     git: Vec<(String, Option<GitInfo>)>,
     keep: Option<HashSet<String>>,
 }
@@ -155,6 +159,15 @@ impl ConvPlan {
                 (id, chunk)
             })
             .collect();
+        let step_times = self
+            .step_times
+            .into_iter()
+            .filter(|id| !unread.contains(id.as_str()))
+            .map(|id| {
+                let times = convdb::read_step_times(&self.app_data, &id);
+                (id, times)
+            })
+            .collect();
         let git = self
             .git
             .into_iter()
@@ -163,7 +176,7 @@ impl ConvPlan {
                 (p, info)
             })
             .collect();
-        ConvFetched { convs, subs, transcripts, git, keep: self.keep }
+        ConvFetched { convs, subs, transcripts, step_times, git, keep: self.keep }
     }
 }
 
@@ -488,12 +501,14 @@ impl Engine {
         let mut keep = want;
         keep.extend(visible);
         let transcripts = self.plan_transcripts(&convs, true);
+        let step_times = self.plan_step_times(&convs, true);
         ConvPlan {
             ls: self.ls.clone(),
             app_data: self.app_data.clone(),
             convs,
             subs,
             transcripts,
+            step_times,
             git,
             keep: Some(keep),
         }
@@ -530,15 +545,46 @@ impl Engine {
             return None;
         }
         let transcripts = self.plan_transcripts(&convs, false);
+        let step_times = self.plan_step_times(&convs, false);
         Some(ConvPlan {
             ls: self.ls.clone(),
             app_data: self.app_data.clone(),
             convs,
             subs: Vec::new(),
             transcripts,
+            step_times,
             git: Vec::new(),
             keep: None,
         })
+    }
+
+    /// Plans one-shot SQLite `steps` timestamp lookups for live conversations whose inherited
+    /// prefix steps may be missing from `transcript.jsonl` (`/btw` side questions, forks, or any
+    /// already-loaded conversation that still has undated calls after its transcript was read).
+    fn plan_step_times(&self, convs: &[ConvReq], include_existing: bool) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for req in convs {
+            if let ConvReq::Ls { id, offset: 0, .. } = req
+                && self.summaries.get(id).is_some_and(|s| s.is_copy)
+                && self.convs.get(id).is_none_or(|c| !c.db_times_probed)
+            {
+                out.push(id.clone());
+            }
+        }
+        if include_existing {
+            for (id, c) in &self.convs {
+                if c.db_times_probed || c.db_sig.is_some() {
+                    continue;
+                }
+                if c.calls.iter().any(|call| call.has_usage() && !call.dated && !call.steps.is_empty())
+                    && !out.contains(id)
+                {
+                    out.push(id.clone());
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     /// The transcripts to read alongside `convs`: theirs, and with `resync` those of recently
@@ -631,6 +677,16 @@ impl Engine {
                 self.apply_sub_steps(&r.id, r.from, r.running, &j);
             }
         }
+        for (id, times) in f.step_times {
+            if let Some(conv) = self.convs.get_mut(&id) {
+                conv.db_times_probed = true;
+                let before = conv.db_step_times.len();
+                conv.db_step_times.extend(times);
+                if conv.db_step_times.len() > before {
+                    changed.insert(id);
+                }
+            }
+        }
         for (id, chunk) in f.transcripts {
             let force = changed.remove(&id);
             self.apply_transcript(&id, Some(chunk), force);
@@ -690,6 +746,7 @@ mod tests {
             convs,
             subs: Vec::new(),
             transcripts: Vec::new(),
+            step_times: Vec::new(),
             git: Vec::new(),
             keep: Some(keep),
         });
@@ -811,6 +868,7 @@ mod tests {
             convs,
             subs: Vec::new(),
             transcripts: Vec::new(),
+            step_times: Vec::new(),
             git: Vec::new(),
             keep: plan.keep,
         });
@@ -886,6 +944,7 @@ mod tests {
             convs,
             subs: Vec::new(),
             transcripts: Vec::new(),
+            step_times: Vec::new(),
             git: Vec::new(),
             keep: plan.keep,
         });
@@ -1075,6 +1134,7 @@ mod tests {
             convs: vec![(req, ls_page(records))],
             subs: Vec::new(),
             transcripts,
+            step_times: Vec::new(),
             git: Vec::new(),
             keep,
         });
@@ -1120,6 +1180,7 @@ mod tests {
             convs: vec![ConvReq::Db { id: b.clone(), have: None }],
             subs: Vec::new(),
             transcripts: vec![(a.clone(), ReadPos::default()), (b.clone(), ReadPos::default())],
+            step_times: Vec::new(),
             git: Vec::new(),
             keep: None,
         };

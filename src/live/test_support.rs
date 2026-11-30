@@ -94,6 +94,7 @@ fn live_call(conv: &str, a: &At) -> LiveCall {
             ctx_max: a.ctx.1,
             checkpoint: a.checkpoint,
             response_id: Some(format!("resp-{conv}-{}", a.step)),
+            execution_id: None,
         },
         dated: true,
         live_seen: false,

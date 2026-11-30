@@ -274,11 +274,15 @@ pub(crate) fn conv_calls(m: &HashMap<String, ModelAgg>) -> u64 {
 }
 
 /// Merges today's live per-conversation call aggregates and latest quota/account snapshot into history.
+/// `corrected_copies` lists confirmed `/btw` or forked conversations whose inherited prefix was
+/// stripped, allowing previously over-counted entries for those IDs to shrink cleanly.
+#[allow(clippy::too_many_arguments)]
 pub fn update_today(
     h: &mut UsageHistory,
     samples: &mut QuotaSamples,
     today: &str,
     live_by_conv: &HashMap<String, HashMap<String, ModelAgg>>,
+    corrected_copies: &HashSet<String>,
     buckets: &[QuotaBucketSample],
     acct: Option<&AccountInfo>,
     quota_at_ms: i64,
@@ -306,6 +310,22 @@ pub fn update_today(
 
     let day = h.days.entry(today.to_string()).or_default();
     day.bf = false;
+    let mut shrunk_copies = false;
+    for cid in corrected_copies {
+        let old_calls = day.by_conv.get(cid).map(conv_calls).unwrap_or(0);
+        if let Some(models) = live_by_conv.get(cid) {
+            let new_calls = conv_calls(models);
+            if new_calls < old_calls {
+                day.by_conv.insert(cid.clone(), models.clone());
+                hist_dirty = true;
+                shrunk_copies = true;
+            }
+        } else if old_calls > 0 {
+            day.by_conv.remove(cid);
+            hist_dirty = true;
+            shrunk_copies = true;
+        }
+    }
     for (cid, models) in live_by_conv {
         let new_calls = conv_calls(models);
         let old_calls = day.by_conv.get(cid).map(conv_calls).unwrap_or(0);
@@ -314,7 +334,7 @@ pub fn update_today(
             hist_dirty = true;
         }
     }
-    if !day.by_conv.is_empty() {
+    if !day.by_conv.is_empty() || shrunk_copies {
         let mut rebuilt: HashMap<String, ModelAgg> = HashMap::new();
         let mut active_convs = 0usize;
         for m in day.by_conv.values() {
@@ -326,7 +346,7 @@ pub fn update_today(
             }
         }
         let (prev_calls, next_calls) = (conv_calls(&day.raw), conv_calls(&rebuilt));
-        if next_calls >= prev_calls {
+        if shrunk_copies || next_calls >= prev_calls {
             if next_calls != prev_calls || day.convs != active_convs {
                 hist_dirty = true;
             }
@@ -2185,5 +2205,31 @@ mod tests {
 
         desktop_dir_index().remove(&conv_dir);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_today_shrinks_overcounted_copy_conversations_only() {
+        let agg = |calls: u64| {
+            HashMap::from([(
+                "gemini-4-neon|Gemini 4 Neon".to_string(),
+                ModelAgg { calls, input: calls * 1000, output: calls * 100, ..Default::default() },
+            )])
+        };
+        let mut h = UsageHistory { v: 2, live_from: "2026-11-30".into(), writable: true, ..Default::default() };
+        let mut samples = QuotaSamples { v: 1, by_acct: HashMap::new() };
+        let initial = HashMap::from([("normal".to_string(), agg(10)), ("btw".to_string(), agg(11))]);
+        let (hd, _) = update_today(&mut h, &mut samples, "2026-11-30", &initial, &HashSet::new(), &[], None, 0);
+        assert!(hd);
+        assert_eq!(conv_calls(&h.days["2026-11-30"].raw), 21);
+
+        // `normal` drops to 5 (e.g. partial reload): monotonic guard keeps 10.
+        // `btw` is in `corrected_copies` and drops 11 -> 1: allowed to shrink, raw drops 21 -> 11.
+        let next = HashMap::from([("normal".to_string(), agg(5)), ("btw".to_string(), agg(1))]);
+        let copies = HashSet::from(["btw".to_string()]);
+        let (hd2, _) = update_today(&mut h, &mut samples, "2026-11-30", &next, &copies, &[], None, 0);
+        assert!(hd2);
+        assert_eq!(conv_calls(&h.days["2026-11-30"].by_conv["normal"]), 10);
+        assert_eq!(conv_calls(&h.days["2026-11-30"].by_conv["btw"]), 1);
+        assert_eq!(conv_calls(&h.days["2026-11-30"].raw), 11);
     }
 }

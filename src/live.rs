@@ -13,7 +13,7 @@
 //! Hooks only tell the engine *when* to look (UDP datagram, see `hook.rs`), so a turn's numbers
 //! show up right after the call ends instead of on the next poll.
 
-use crate::call::{Call, ModelAgg, ModelId, Tokens};
+use crate::call::{Call, DedupSet, ModelAgg, ModelId, Tokens};
 use crate::cli_usage::{CliScanner, CliSnapshot, apply_cli_delta};
 use crate::config::{
     Config, OnlinePrices, find_app_data_dir, find_cli_data_dir, find_plugin_data_dir, load_config, write_atomic,
@@ -169,12 +169,17 @@ impl LiveCall {
             steps: g["stepIndices"].as_array().map(|a| a.iter().map(num).collect()).unwrap_or_default(),
             at_ms: if live_seen { seen_at } else { 0 },
             response_id: usage["responseId"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+            execution_id: g["executionId"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
         };
         Self { call, live_seen, ..Default::default() }
     }
 }
 
 // ---------------------------------------------------------------- conversations & subagent steps
+
+/// Grace margin when comparing step timestamps against `Summary::created_ms`: SQLite `steps`
+/// timestamps have 1-second resolution while `createdTime` has milliseconds.
+const INHERIT_GRACE_MS: i64 = 2_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
@@ -184,6 +189,8 @@ pub struct Summary {
     pub modified_ms: i64,
     pub parent: Option<String>,
     pub root: Option<String>,
+    /// True when the language_server marks this trajectory as a `/btw` side question or fork.
+    pub is_copy: bool,
     pub sub_type: Option<String>,
     pub sub_role: Option<String>,
     pub workspace: Option<String>,
@@ -221,37 +228,87 @@ pub struct Conv {
     loaded_once: bool,
     last_conv_mod: i64,
     transcript: Option<Transcript>,
+    /// Step timestamps read from `<id>.db`'s `steps` table when `transcript.jsonl` lacked them
+    /// (e.g. inherited prefix steps copied into a `/btw` side question or forked conversation).
+    db_step_times: HashMap<u64, i64>,
+    db_times_probed: bool,
     /// Set when `calls` came from the conversation database instead of the language_server.
     db_sig: Option<DbSig>,
     /// Last successful fetch, and last time it brought new or changed records.
     fetched_at: Option<Instant>,
     changed_at: Option<Instant>,
-    /// Bumped whenever `calls` change (new records or re-dating); keys `today_cost`.
+    /// Bumped whenever `calls` change (new records or re-dating); keys `today_cache`.
     rev: u64,
-    today_cost: std::cell::Cell<Option<TodayCost>>,
 }
 
 impl Conv {
-    /// Calls with usage, in order.
-    fn usage_calls(&self) -> impl Iterator<Item = &LiveCall> {
-        self.calls.iter().filter(|c| c.has_usage())
+    /// Calls with usage, starting from index `start`, in order.
+    fn usage_calls_from(&self, start: usize) -> impl Iterator<Item = &LiveCall> {
+        self.calls.get(start..).unwrap_or_default().iter().filter(|c| c.has_usage())
     }
 
-    /// Calls with usage made at or after `since_ms`.
-    fn calls_since(&self, since_ms: i64) -> impl Iterator<Item = &LiveCall> {
-        self.usage_calls().filter(move |c| c.at_ms >= since_ms)
+    /// Calls with usage, in order.
+    fn usage_calls(&self) -> impl Iterator<Item = &LiveCall> {
+        self.usage_calls_from(0)
+    }
+
+    /// Calls with usage starting from index `start`, made at or after `since_ms`.
+    fn calls_since_from(&self, start: usize, since_ms: i64) -> impl Iterator<Item = &LiveCall> {
+        self.usage_calls_from(start).filter(move |c| c.at_ms >= since_ms)
     }
 }
 
-/// A conversation's cost and tokens today, valid while `rev`, the local day and the pricing
-/// rules' fingerprint are unchanged.
+/// Cached cross-conversation deduplicated live today cost & tokens.
 #[derive(Clone, Copy, Debug)]
-struct TodayCost {
-    rev: u64,
-    day: LocalDay,
-    rules: u64,
+struct LiveTodayCache {
+    key: (u64, usize, u64, LocalDay, u64),
     cost: f64,
     tokens: u64,
+}
+
+/// Maps each `response_id` (and `execution_id` for non-subagents) to the earliest-created
+/// conversation that contains it, so `/btw` side questions and forks recognize copied calls.
+pub(super) struct CallOwners<'a> {
+    by_resp: HashMap<&'a str, (&'a str, i64)>,
+    by_exec: HashMap<&'a str, (&'a str, i64)>,
+}
+
+impl<'a> CallOwners<'a> {
+    pub(super) fn build(eng: &'a Engine) -> Self {
+        let mut by_resp: HashMap<&'a str, (&'a str, i64)> = HashMap::new();
+        let mut by_exec: HashMap<&'a str, (&'a str, i64)> = HashMap::new();
+        for (cid, conv) in &eng.convs {
+            let Some(summary) = eng.summaries.get(cid) else { continue };
+            let created = summary.created_ms;
+            if created <= 0 {
+                continue;
+            }
+            let is_sub = summary.root.is_some() || summary.sub_type.is_some();
+            for c in conv.usage_calls() {
+                if let Some(rid) = c.response_id.as_deref().filter(|s| !s.is_empty()) {
+                    by_resp
+                        .entry(rid)
+                        .and_modify(|cur| {
+                            if (created, cid.as_str()) < (cur.1, cur.0) {
+                                *cur = (cid.as_str(), created);
+                            }
+                        })
+                        .or_insert((cid.as_str(), created));
+                }
+                if !is_sub && let Some(eid) = c.execution_id.as_deref().filter(|s| !s.is_empty()) {
+                    by_exec
+                        .entry(eid)
+                        .and_modify(|cur| {
+                            if (created, cid.as_str()) < (cur.1, cur.0) {
+                                *cur = (cid.as_str(), created);
+                            }
+                        })
+                        .or_insert((cid.as_str(), created));
+                }
+            }
+        }
+        Self { by_resp, by_exec }
+    }
 }
 
 /// Where a conversation's generator records are read from (see `fetch_conv`).
@@ -303,7 +360,13 @@ fn fetch_conv(ls: &LsClient, app_data: &Path, req: &ConvReq) -> Result<ConvData,
                 return Ok(ConvData::Db(None));
             }
             convdb::read(app_data, id, sig).map(|(calls, meta)| {
-                let calls = calls.into_iter().map(LiveCall::from).collect();
+                let calls = calls
+                    .into_iter()
+                    .map(|call| {
+                        let dated = call.at_ms > 0;
+                        LiveCall { call, dated, ..Default::default() }
+                    })
+                    .collect();
                 ConvData::Db(Some((sig, calls, Box::new(Summary::from(meta)))))
             })
         }
@@ -744,6 +807,9 @@ pub struct Engine {
     evict_at: Option<Instant>,
     evict_day: String,
     tick_errors: Vec<String>,
+    /// Bumped whenever summaries change so `today_cache` invalidates when `created_ms` arrives.
+    summaries_rev: u64,
+    today_cache: std::cell::Cell<Option<LiveTodayCache>>,
 }
 
 impl Engine {
@@ -786,6 +852,8 @@ impl Engine {
             evict_at: None,
             evict_day: String::new(),
             tick_errors: Vec::new(),
+            summaries_rev: 0,
+            today_cache: std::cell::Cell::new(None),
         }
     }
 
@@ -818,13 +886,29 @@ impl Engine {
             }
             let tm = &s["trajectoryMetadata"];
             let spec = &tm["subagentSpec"];
+            let is_side_question = s["trajectoryType"].as_str().is_some_and(|t| t.contains("SIDE_QUESTION"))
+                || s["trajectoryType"].as_u64() == Some(22);
+            let is_fork = tm["isBattleModeFork"].as_bool().unwrap_or(false)
+                || tm["baseTrajectoryIdentifier"].as_str().is_some_and(|b| !b.is_empty())
+                || s["baseTrajectoryIdentifier"].as_str().is_some_and(|b| !b.is_empty());
+            let is_copy = is_side_question || is_fork;
+            let has_sub_spec = spec["typeName"].as_str().is_some_and(|t| !t.is_empty());
             let next = Summary {
                 status: s["status"].as_str().unwrap_or("").to_string(),
                 step_count: num(&s["stepCount"]),
                 created_ms: s["createdTime"].as_str().and_then(parse_ts).unwrap_or(0),
                 modified_ms: s["lastModifiedTime"].as_str().and_then(parse_ts).unwrap_or(0),
-                parent: tm["parentConversationId"].as_str().filter(|p| *p != id).map(str::to_string),
-                root: tm["rootConversationId"].as_str().filter(|r| *r != id).map(str::to_string),
+                parent: if is_copy && !has_sub_spec {
+                    None
+                } else {
+                    tm["parentConversationId"].as_str().filter(|p| *p != id).map(str::to_string)
+                },
+                root: if is_copy && !has_sub_spec {
+                    None
+                } else {
+                    tm["rootConversationId"].as_str().filter(|r| *r != id).map(str::to_string)
+                },
+                is_copy,
                 sub_type: spec["typeName"].as_str().map(str::to_string),
                 sub_role: spec["role"].as_str().map(str::to_string),
                 workspace: s["workspaces"][0]["repository"]["computedName"]
@@ -857,6 +941,7 @@ impl Engine {
             }
             self.summaries.insert(id.clone(), next);
         }
+        self.summaries_rev = self.summaries_rev.wrapping_add(1);
     }
 
     /// What to read for `id`: the language_server if it already has the conversation loaded,
@@ -945,7 +1030,9 @@ impl Engine {
                     return Applied::Unchanged;
                 }
                 for (new, old) in calls.iter_mut().zip(&conv.calls) {
-                    new.set_dating(old.dating());
+                    if old.dated {
+                        new.set_dating(old.dating());
+                    }
                 }
                 conv.calls = calls;
                 conv.loaded_once = true;
@@ -954,6 +1041,7 @@ impl Engine {
                 conv.changed_at = Some(now);
                 conv.rev += 1;
                 self.summaries.insert(id.clone(), *summary);
+                self.summaries_rev = self.summaries_rev.wrapping_add(1);
                 Applied::Changed
             }
             _ => Applied::Stale,
@@ -1005,7 +1093,7 @@ impl Engine {
         let conv_mod = summary_mod.max(file_mod);
         if force || parsed_new || conv_mod != conv.last_conv_mod {
             conv.last_conv_mod = conv_mod;
-            date_calls(&mut conv.calls, &t.steps, conv_mod);
+            date_calls(&mut conv.calls, &t.steps, &conv.db_step_times, conv_mod);
             conv.rev += 1;
         }
     }
@@ -1024,20 +1112,93 @@ impl Engine {
         self.user_status_at = Some(Instant::now());
     }
 
+    /// Index in `conv.calls` where conversation `id`'s own calls begin, excluding any prefix
+    /// copied from a parent conversation when `/btw` or Fork created it.
+    pub(super) fn own_start_with(&self, owners: &CallOwners<'_>, id: &str) -> usize {
+        let Some(conv) = self.convs.get(id) else { return 0 };
+        let summary = self.summaries.get(id);
+        let is_sub = summary.is_some_and(|s| s.root.is_some() || s.sub_type.is_some());
+        if is_sub {
+            return 0;
+        }
+        let created_ms = summary.map(|s| s.created_ms).unwrap_or(0);
+        let is_copy = summary.is_some_and(|s| s.is_copy);
+
+        let is_inherited = |c: &LiveCall| {
+            if created_ms > 0 && c.dated && c.at_ms > 0 && c.at_ms + INHERIT_GRACE_MS < created_ms {
+                return true;
+            }
+            if created_ms > 0
+                && let Some(rid) = c.response_id.as_deref().filter(|s| !s.is_empty())
+                && let Some(&(owner_id, owner_created)) = owners.by_resp.get(rid)
+                && owner_id != id
+                && owner_created < created_ms
+            {
+                return true;
+            }
+            if created_ms > 0
+                && let Some(eid) = c.execution_id.as_deref().filter(|s| !s.is_empty())
+                && let Some(&(owner_id, owner_created)) = owners.by_exec.get(eid)
+                && owner_id != id
+                && owner_created < created_ms
+            {
+                return true;
+            }
+            false
+        };
+
+        let Some(first_usage) = conv.calls.iter().find(|c| c.has_usage()) else {
+            return 0;
+        };
+        if !is_copy && !is_inherited(first_usage) {
+            return 0;
+        }
+        let mut last_inh = None;
+        for (i, c) in conv.calls.iter().enumerate() {
+            if c.has_usage() && is_inherited(c) {
+                last_inh = Some(i);
+            }
+        }
+        last_inh.map_or(0, |i| i + 1)
+    }
+
+    fn ordered_conv_ids(&self) -> Vec<&String> {
+        let mut ids: Vec<&String> = self.convs.keys().collect();
+        ids.sort_by_key(|cid| {
+            let created = self.summaries.get(*cid).map(|s| s.created_ms).unwrap_or(0);
+            let key = if created > 0 { created } else { i64::MAX };
+            (key, cid.as_str())
+        });
+        ids
+    }
+
     /// Merges today's live usage into the usage store. Returns the files to write; call
     /// `PendingWrites::write` after releasing the ENGINE lock.
     pub fn sync_usage_store(&self) -> PendingWrites {
         let day = LocalDay::today();
         let today = day.key();
+        let owners = CallOwners::build(self);
+        let mut seen = DedupSet::default();
         let mut live_by_conv: HashMap<String, HashMap<String, ModelAgg>> = HashMap::new();
-        for (cid, conv) in &self.convs {
-            for c in conv.calls_since(day.start_ms()) {
+        let mut corrected_copies: HashSet<String> = HashSet::new();
+        for cid in self.ordered_conv_ids() {
+            let Some(conv) = self.convs.get(cid) else { continue };
+            let start = self.own_start_with(&owners, cid);
+            let mut skipped_dup = false;
+            for c in conv.calls_since_from(start, day.start_ms()) {
+                if !seen.insert(&c.call) {
+                    skipped_dup = true;
+                    continue;
+                }
                 live_by_conv
                     .entry(cid.clone())
                     .or_default()
                     .entry(c.model.bucket_key())
                     .or_default()
                     .add_tokens(&c.tokens);
+            }
+            if start > 0 || skipped_dup {
+                corrected_copies.insert(cid.clone());
             }
         }
         let buckets = self.quota_bucket_samples();
@@ -1051,6 +1212,7 @@ impl Engine {
                 &mut store.samples,
                 &today,
                 &live_by_conv,
+                &corrected_copies,
                 &buckets,
                 self.account.as_ref(),
                 self.quota_at_ms,
@@ -1133,26 +1295,33 @@ impl Engine {
     }
 
     /// Today's total cost and tokens (desktop live + persisted snapshot + `agy CLI`).
+    /// Deduplicates across conversations and strips inherited `/btw` / Fork prefixes so copied
+    /// parent calls are never double-counted.
     fn today_totals(&self, pricer: &Pricer, day: &LocalDay) -> TodayTotals {
         let midnight = day.start_ms();
-        let fp = pricer.fingerprint();
-        let (mut live_cost, mut live_tok) = (0.0, 0u64);
-        for conv in self.convs.values() {
-            let (cost, tok) = match conv.today_cost.get() {
-                Some(t) if t.rev == conv.rev && t.day == *day && t.rules == fp => (t.cost, t.tokens),
-                _ => {
-                    let (mut cost, mut tok) = (0.0, 0u64);
-                    for c in conv.calls_since(midnight) {
+        let rev_sum = self.convs.values().fold(0u64, |acc, c| acc.wrapping_add(c.rev));
+        let cache_key = (rev_sum, self.convs.len(), self.summaries_rev, *day, pricer.fingerprint());
+        let (live_cost, live_tok) = match self.today_cache.get() {
+            Some(c) if c.key == cache_key => (c.cost, c.tokens),
+            _ => {
+                let owners = CallOwners::build(self);
+                let mut seen = DedupSet::default();
+                let (mut cost, mut tok) = (0.0, 0u64);
+                for cid in self.ordered_conv_ids() {
+                    let Some(conv) = self.convs.get(cid) else { continue };
+                    let start = self.own_start_with(&owners, cid);
+                    for c in conv.calls_since_from(start, midnight) {
+                        if !seen.insert(&c.call) {
+                            continue;
+                        }
                         cost += pricer.call_cost(c).total();
                         tok += c.tokens.total();
                     }
-                    conv.today_cost.set(Some(TodayCost { rev: conv.rev, day: *day, rules: fp, cost, tokens: tok }));
-                    (cost, tok)
                 }
-            };
-            live_cost += cost;
-            live_tok += tok;
-        }
+                self.today_cache.set(Some(LiveTodayCache { key: cache_key, cost, tokens: tok }));
+                (cost, tok)
+            }
+        };
         // Today's history, priced the way the Usage tab prices it. Copied under the USAGE lock and
         // priced after releasing it. On a price-cut day the day's calls on disk come from the copy
         // `refresh_cut_day_calls` reads off the ENGINE lock; until its first read only the live
@@ -1166,8 +1335,18 @@ impl Engine {
         });
         let persisted = snap.map(|(rec, disk)| {
             let exact = pricer.is_cut_day(day).then(|| {
-                let live: Vec<Call> =
-                    self.convs.values().flat_map(|conv| conv.calls_since(midnight)).map(|c| c.call.clone()).collect();
+                let owners = CallOwners::build(self);
+                let mut seen = DedupSet::default();
+                let mut live = Vec::new();
+                for cid in self.ordered_conv_ids() {
+                    let Some(conv) = self.convs.get(cid) else { continue };
+                    let start = self.own_start_with(&owners, cid);
+                    for c in conv.calls_since_from(start, midnight) {
+                        if seen.insert(&c.call) {
+                            live.push(c.call.clone());
+                        }
+                    }
+                }
                 with_live_calls(&live, disk.as_deref().unwrap_or_default(), day)
             });
             let priced = price_recorded_day(&rec, day, pricer, exact.as_deref());
@@ -1190,7 +1369,12 @@ impl Engine {
     }
 }
 
-fn date_calls(calls: &mut [LiveCall], steps: &HashMap<u64, crate::transcript::StepInfo>, conv_mod_ms: i64) {
+fn date_calls(
+    calls: &mut [LiveCall],
+    steps: &HashMap<u64, crate::transcript::StepInfo>,
+    db_steps: &HashMap<u64, i64>,
+    conv_mod_ms: i64,
+) {
     for c in calls.iter_mut() {
         let (mut at, mut label) = (None::<i64>, None::<&String>);
         for i in c.steps.iter().filter_map(|s| steps.get(s)) {
@@ -1198,6 +1382,13 @@ fn date_calls(calls: &mut [LiveCall], steps: &HashMap<u64, crate::transcript::St
                 at = Some(at.map_or(i.at_ms, |a| a.min(i.at_ms)));
             }
             label = label.or(i.label.as_ref());
+        }
+        if at.is_none() && !db_steps.is_empty() {
+            for &ms in c.steps.iter().filter_map(|s| db_steps.get(s)) {
+                if ms > 0 {
+                    at = Some(at.map_or(ms, |a| a.min(ms)));
+                }
+            }
         }
         if let Some(at) = at {
             c.at_ms = at;
@@ -1521,11 +1712,12 @@ mod tests {
         steps.insert(5, StepInfo { at_ms: day1 + 10_000, label: Some("step 5".into()) });
         steps.insert(10, StepInfo { at_ms: day2, label: Some("step 10".into()) });
 
+        let empty_db = HashMap::new();
         let mut old_calls = vec![
             LiveCall::from(Call { steps: vec![1], ..Default::default() }),
             LiveCall::from(Call { steps: vec![], ..Default::default() }),
         ];
-        date_calls(&mut old_calls, &steps, day1_end);
+        date_calls(&mut old_calls, &steps, &empty_db, day1_end);
         assert_eq!(old_calls[0].at_ms, day1);
         assert!(old_calls[0].dated);
         assert_eq!(old_calls[1].at_ms, day1_end);
@@ -1543,7 +1735,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        date_calls(&mut cross, &steps, day2);
+        date_calls(&mut cross, &steps, &empty_db, day2);
         assert_eq!(cross[0].at_ms, day1);
         assert_eq!(cross[1].at_ms, day1);
         assert_eq!(cross[2].at_ms, day1);
@@ -1552,7 +1744,7 @@ mod tests {
         assert_eq!(cross[5].at_ms, day2 + 5_000);
 
         steps.insert(12, StepInfo { at_ms: day2 + 4_500, label: Some("Final reply".into()) });
-        date_calls(&mut cross, &steps, day2 + 5_000);
+        date_calls(&mut cross, &steps, &empty_db, day2 + 5_000);
         assert_eq!(cross[5].at_ms, day2 + 4_500);
         assert!(cross[5].dated);
         assert_eq!(cross[5].label.as_deref(), Some("Final reply"));
@@ -1612,5 +1804,155 @@ mod tests {
         assert!(eng.ls_loaded.contains("child-1"));
         assert!(eng.ls_loaded.contains("grand-1"));
         assert!(!eng.ls_loaded.contains("historical-only"));
+    }
+
+    #[test]
+    fn btw_and_fork_exclude_inherited_prefix_from_conv_and_today_totals() {
+        let mut eng = Engine::new(LsClient::new("127.0.0.1:0", "tok", false));
+        let cfg = test_support::view_config();
+        let clock = test_support::clock();
+        let now = clock.now;
+        let min = 60_000i64;
+
+        let mk_call = |conv: &str, step: u64, at_ms: i64, rid: &str, exec: &str, input: u64| LiveCall {
+            call: Call {
+                conv_id: conv.into(),
+                source: crate::call::DESKTOP,
+                model: ModelId::new("gemini-4-neon", "Gemini 4 Neon"),
+                tokens: Tokens { input, output: 100, ..Default::default() },
+                at_ms,
+                steps: vec![step],
+                response_id: Some(rid.into()),
+                execution_id: Some(exec.into()),
+                ..Default::default()
+            },
+            dated: true,
+            ..Default::default()
+        };
+
+        // 1. SIDE_QUESTION summary is flagged as copy and NOT misclassified as a subagent.
+        eng.apply_summaries(&json!({
+            "trajectorySummaries": {
+                "parent": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 4,
+                    "createdTime": "2026-11-27T10:00:00Z"
+                },
+                "btw": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 6,
+                    "createdTime": "2026-11-27T11:00:00Z",
+                    "trajectoryType": "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION",
+                    "trajectoryMetadata": {
+                        "parentConversationId": "parent",
+                        "rootConversationId": "parent"
+                    }
+                },
+                "fork-fast": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 5,
+                    "createdTime": "2026-11-27T10:01:01Z"
+                },
+                "fork-from-yesterday": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 4,
+                    "createdTime": "2026-11-27T11:30:00Z"
+                }
+            }
+        }));
+        assert!(eng.summaries["btw"].is_copy);
+        assert_eq!(eng.summaries["btw"].parent, None);
+        assert_eq!(eng.summaries["btw"].root, None);
+
+        let p_t1 = parse_ts("2026-11-27T10:01:00Z").unwrap();
+        let p_t2 = parse_ts("2026-11-27T10:20:00Z").unwrap();
+        let btw_t = parse_ts("2026-11-27T11:01:00Z").unwrap();
+        let fast_t = parse_ts("2026-11-27T10:02:00Z").unwrap();
+        let yest_t = now - 26 * 3_600_000;
+        let fork_t = parse_ts("2026-11-27T11:31:00Z").unwrap();
+
+        // Parent has 2 calls (100k + 100k input).
+        eng.convs.insert(
+            "parent".into(),
+            Conv {
+                calls: vec![
+                    mk_call("parent", 1, p_t1, "r-p1", "e-p1", 100_000),
+                    mk_call("parent", 3, p_t2, "r-p2", "e-p2", 100_000),
+                ],
+                ..Default::default()
+            },
+        );
+        // `/btw` copied both parent calls and added 1 own call (50k input).
+        eng.convs.insert(
+            "btw".into(),
+            Conv {
+                calls: vec![
+                    mk_call("btw", 1, p_t1, "r-p1", "e-p1", 100_000),
+                    mk_call("btw", 3, p_t2, "r-p2", "e-p2", 100_000),
+                    mk_call("btw", 5, btw_t, "r-btw", "e-btw", 50_000),
+                ],
+                ..Default::default()
+            },
+        );
+        // `fork-fast` was created 1s after `p_t1` (inside 2s grace), caught via `response_id`/`execution_id`.
+        eng.convs.insert(
+            "fork-fast".into(),
+            Conv {
+                calls: vec![
+                    mk_call("fork-fast", 1, p_t1, "r-p1", "e-p1", 100_000),
+                    mk_call("fork-fast", 2, fast_t, "r-fast", "e-fast", 25_000),
+                ],
+                ..Default::default()
+            },
+        );
+        // `fork-from-yesterday` copied an unloaded yesterday parent's call, dated via `db_step_times`.
+        let mut fork_calls = vec![
+            LiveCall {
+                call: Call {
+                    conv_id: "fork-from-yesterday".into(),
+                    source: crate::call::DESKTOP,
+                    model: ModelId::new("gemini-4-neon", "Gemini 4 Neon"),
+                    tokens: Tokens { input: 200_000, output: 100, ..Default::default() },
+                    steps: vec![1],
+                    response_id: Some("r-yest".into()),
+                    ..Default::default()
+                },
+                dated: false,
+                ..Default::default()
+            },
+            mk_call("fork-from-yesterday", 3, fork_t, "r-fork", "e-fork", 25_000),
+        ];
+        let db_steps = HashMap::from([(1u64, yest_t)]);
+        date_calls(&mut fork_calls, &HashMap::new(), &db_steps, fork_t + min);
+        assert_eq!(fork_calls[0].at_ms, yest_t);
+        assert!(fork_calls[0].dated);
+        eng.convs.insert("fork-from-yesterday".into(), Conv { calls: fork_calls, ..Default::default() });
+
+        let panes = HashSet::from([
+            "parent".to_string(),
+            "btw".to_string(),
+            "fork-fast".to_string(),
+            "fork-from-yesterday".to_string(),
+        ]);
+        let payload = eng.build_payload(&panes, &cfg, None, clock);
+        let pricer = Pricer::new(&cfg.models, None, now);
+        let c100 = pricer.call_cost(&mk_call("x", 1, now, "a", "b", 100_000)).total();
+        let c50 = pricer.call_cost(&mk_call("x", 1, now, "a", "b", 50_000)).total();
+        let c25 = pricer.call_cost(&mk_call("x", 1, now, "a", "b", 25_000)).total();
+
+        assert!((payload.views["parent"].cost_conv - 2.0 * c100).abs() < 1e-9);
+        assert!((payload.views["btw"].cost_conv - c50).abs() < 1e-9, "/btw counts only its own call");
+        assert!((payload.views["fork-fast"].cost_conv - c25).abs() < 1e-9, "fast fork strips parent call by owner");
+        assert!(
+            (payload.views["fork-from-yesterday"].cost_conv - c25).abs() < 1e-9,
+            "fork from unloaded yesterday parent strips copied prefix via db_step_times"
+        );
+        let expected_today = 2.0 * c100 + c50 + 2.0 * c25;
+        assert!(
+            (payload.today - expected_today).abs() < 1e-9,
+            "today total must count every unique call once (got {}, expected {})",
+            payload.today,
+            expected_today
+        );
     }
 }

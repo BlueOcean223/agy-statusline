@@ -167,6 +167,8 @@ pub struct Call {
     pub checkpoint: i64,
     /// The provider's response ID; the same value in the language_server and in the database.
     pub response_id: Option<String>,
+    /// Antigravity's turn execution ID; preserved verbatim when `/btw` or Fork copies parent calls.
+    pub execution_id: Option<String>,
 }
 
 impl Call {
@@ -186,15 +188,18 @@ impl Call {
     }
 }
 
-/// Recognizes the same call read twice: from the language_server and a database, or from two
-/// database copies.
+/// Recognizes the same call read twice: from the language_server and a database, or copied into a
+/// `/btw` side question or forked conversation.
 ///
-/// Calls with equal response IDs are the same call. Otherwise a call matches one with the same
-/// conversation, second, input and output tokens, unless both carry response IDs (then the IDs
-/// already said they differ).
+/// Calls with equal response IDs are the same call across conversations. When a response ID is
+/// missing, calls sharing `(execution_id, step, input, output)` across conversations (or
+/// `(conv_id, second, input, output)` within one conversation) are treated as the same call,
+/// unless both carry distinct response IDs.
 #[derive(Default)]
 pub struct DedupSet {
     ids: HashSet<String>,
+    /// Cross-conversation fallback key (`execution_id:step:in:out`) -> whether some copy lacked a response ID.
+    execs: HashMap<String, bool>,
     /// Soft key -> whether some call with that key had no response ID.
     soft: HashMap<String, bool>,
 }
@@ -206,9 +211,29 @@ impl DedupSet {
         if id.is_some_and(|id| self.ids.contains(id)) {
             return false;
         }
+        let exec_key = c
+            .execution_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .zip(c.step())
+            .map(|(e, step)| format!("{e}:{step}:{}:{}", c.tokens.input, c.tokens.output));
         let soft = format!("{}:{}:{}:{}", c.conv_id, c.at_ms.div_euclid(1000), c.tokens.input, c.tokens.output);
         if let Some(id) = id {
             self.ids.insert(id.to_string());
+        }
+        let mut dup = false;
+        if let Some(ek) = exec_key {
+            match self.execs.get_mut(&ek) {
+                Some(without_id) if *without_id => {
+                    *without_id = id.is_none();
+                    dup = true;
+                }
+                Some(_) if id.is_none() => dup = true,
+                Some(_) => {}
+                None => {
+                    self.execs.insert(ek, id.is_none());
+                }
+            }
         }
         match self.soft.get_mut(&soft) {
             // A copy without an ID was seen: this is that call. With an ID, it now names the copy,
@@ -219,10 +244,10 @@ impl DedupSet {
             }
             // Only calls with IDs had this key: the same call only if this one has no ID.
             Some(_) if id.is_none() => false,
-            Some(_) => true,
+            Some(_) => !dup,
             None => {
                 self.soft.insert(soft, id.is_none());
-                true
+                !dup
             }
         }
     }
@@ -302,5 +327,26 @@ mod tests {
         assert_eq!(ModelId::from_bucket_key(&m.bucket_key()), m);
         assert_eq!(ModelId::from_bucket_key("gemini-4-neon"), ModelId::new("gemini-4-neon", ""), "pre-ADR key");
         assert_eq!(ModelId::new("gemini-4-neon", "Gemini 4 Neon").price_key(), "gemini-4-neon gemini 4 neon");
+    }
+
+    #[test]
+    fn dedup_matches_cross_conversation_copy_by_execution_id_when_response_id_missing() {
+        let mk = |conv: &str, rid: Option<&str>, exec: &str, step: u64, at_ms: i64| Call {
+            conv_id: conv.into(),
+            at_ms,
+            steps: vec![step],
+            tokens: Tokens { input: 500, output: 100, ..Default::default() },
+            response_id: rid.map(str::to_string),
+            execution_id: Some(exec.into()),
+            ..Default::default()
+        };
+        let mut seen = DedupSet::default();
+        assert!(seen.insert(&mk("parent", Some("r1"), "exec-1", 3, 1_000)));
+        assert!(!seen.insert(&mk("btw", None, "exec-1", 3, 9_000)), "id-less copy matches by execution_id + step");
+        assert!(seen.insert(&mk("parent", Some("r2"), "exec-1", 3, 2_000)), "distinct response_id still counts");
+
+        let mut seen = DedupSet::default();
+        assert!(seen.insert(&mk("btw", None, "exec-2", 5, 9_000)));
+        assert!(!seen.insert(&mk("parent", Some("r3"), "exec-2", 5, 1_000)), "reverse order also deduplicates");
     }
 }
