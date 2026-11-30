@@ -285,11 +285,27 @@
   };
 
   // ---------------------------------------------------------------- segments
+  const modelBaseName = (label) =>
+    String(label || '').replace(/\s*\([^)]*\)\s*$/, '').toLowerCase().trim().replace(/[\s.]+/g, '-');
+  // Only compare Gemini and Claude labels (Orchestrator / GPT-OSS use distinct backend IDs).
+  // Dots and hyphens are equivalent, and Claude API responses may append the reasoning level
+  // (e.g. "Claude Opus 5.5 (High)" or "Claude Opus 5.5" → "claude-opus-5-5-high").
   const modelMismatch = (display, resp) => {
     if (!display || !resp) return false;
-    const fam = display.split(' (')[0].toLowerCase().replace(/\s+/g, '-');
-    const r = resp.toLowerCase();
-    return !fam.includes(r) && !r.includes(fam);
+    const d = String(display).trim();
+    if (!/^(gemini|claude)\b/i.test(d)) return false;
+    const base = modelBaseName(d);
+    const r = String(resp).toLowerCase().trim().replace(/\./g, '-');
+    if (r === base) return false;
+    const m = /\(([^)]+)\)\s*$/.exec(d);
+    if (m) {
+      const qual = m[1].toLowerCase().trim().replace(/\s+/g, '-');
+      if (r === base + '-' + qual) return false;
+    }
+    if (/^claude\b/i.test(d) && r.startsWith(base + '-') && /^(high|medium|low|max|thinking)$/.test(r.slice(base.length + 1))) {
+      return false;
+    }
+    return true;
   };
   const isPlaceholderModel = (m) => !m || /PLACEHOLDER|MODEL_/i.test(m);
 
@@ -491,9 +507,18 @@
     return g;
   };
 
+  // Wraps trailing status pills (`running` / subagent state) in a zero-basis flex slot so their
+  // skin margin/padding never forces an extra line wrap in narrow panes.
+  const fillSlot = (node) => {
+    if (!node || !node.classList || (!node.classList.contains('k-run') && !node.classList.contains('sst'))) return node;
+    const f = el('span', 'fill');
+    f.append(node);
+    return f;
+  };
+
   const line = (items, cls) => {
     const l = el('div', 'ln' + (cls ? ' ' + cls : ''));
-    l.append(...items.filter(Boolean));
+    l.append(...items.filter(Boolean).map(fillSlot));
     return l.childElementCount ? l : null;
   };
 
@@ -695,10 +720,12 @@ ${PAL_CSS}
 .${BAR} .arc{fill:none;stroke:var(--kc);stroke-width:3.6;stroke-linecap:round}
 .${BAR} .pulse{width:7px;height:7px;border-radius:50%;background:var(--kc);margin-right:.42em;animation:agyBarPulse 1.2s ease-in-out infinite}
 @keyframes agyBarPulse{0%,100%{opacity:1}50%{opacity:.25}}
-.${BAR} .ln > .seg.k-run,.${BAR} .seg.sst{flex:1 1 0;min-width:0;max-width:max-content;overflow:hidden}
-.${BAR} .ln > .seg.k-run > *,.${BAR} .seg.sst > *{flex-shrink:0}
-.${BAR}[data-skin="plain"] .ln > .seg.k-run,.${BAR}[data-skin="plain"] .seg.sst{margin-left:.55em;padding-left:1.05em}
-.${BAR}[data-skin="plain"] .ln > .seg.k-run::before,.${BAR}[data-skin="plain"] .seg.sst::before{left:0}
+.${BAR} .ln > .fill{display:flex;flex:1 1 0;min-width:0;max-width:max-content;overflow:hidden}
+.${BAR} .fill > .seg{flex-shrink:0}
+.${BAR}[data-skin="pill"] .ln > .fill:not(:first-child){margin-left:-5px}
+.${BAR}[data-skin="pill"] .ln > .fill:not(:first-child) > .seg{margin-left:5px}
+.${BAR}[data-skin="powerline"] .ln > .fill:not(:first-child){margin-left:-.3em}
+.${BAR}[data-skin="powerline"] .ln > .fill > .seg{margin-left:0}
 .${BAR} .seg.k-run.idle{visibility:hidden;pointer-events:none}
 .${BAR} .ln.sub > .seg[data-col]{box-sizing:border-box}
 .${BAR} .ln.sub > .seg.ph::before{visibility:hidden}
@@ -710,7 +737,7 @@ ${PAL_CSS}
 .${BAR}[data-skin="powerline"] .ln{margin-left:0;clip-path:none;row-gap:3px}
 .${BAR}[data-skin="powerline"] .ln.sub{margin-left:.4em}
 .${BAR}[data-skin="powerline"] .seg{margin-left:-.3em;padding:0 .92em 0 1.02em;line-height:1.72;background:var(--kc);color:var(--pl-ink);clip-path:polygon(0 0,calc(100% - .58em) 0,100% 50%,calc(100% - .58em) 100%,0 100%,.58em 50%)}
-.${BAR}[data-skin="powerline"] .seg:first-child{margin-left:0;padding-left:.68em;border-radius:5px 0 0 5px;clip-path:polygon(0 0,calc(100% - .58em) 0,100% 50%,calc(100% - .58em) 100%,0 100%)}
+.${BAR}[data-skin="powerline"] .ln > .seg:first-child{margin-left:0;padding-left:.68em;border-radius:5px 0 0 5px;clip-path:polygon(0 0,calc(100% - .58em) 0,100% 50%,calc(100% - .58em) 100%,0 100%)}
 .${BAR}[data-skin="powerline"] .seg::before{content:none}
 .${BAR}[data-skin="powerline"] .seg .pace-ok,.${BAR}[data-skin="powerline"] .seg .pace-hi,.${BAR}[data-skin="powerline"] .seg .real.odd,.${BAR}[data-skin="powerline"] .seg .tree{color:inherit;font-weight:700}
 .${BAR}[data-skin="powerline"] .seg .real{opacity:.85}
@@ -726,7 +753,7 @@ ${PAL_CSS}
 .${TIP}{position:fixed;z-index:2147483600;pointer-events:none;box-sizing:border-box;max-width:min(420px,calc(100vw - 16px));
  padding:.38rem .62rem .42rem;border:1px solid var(--sep);border-radius:8px;background:var(--p-bg);box-shadow:0 6px 20px rgba(0,0,0,.18);
  font-family:"Google Sans Code","JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,"PingFang SC",monospace;
- font-size:11.5px;line-height:1.55;font-weight:500;color:var(--k-text);white-space:pre-line;overflow-wrap:anywhere}
+ font-size:11.5px;line-height:1.55;font-weight:500;color:var(--k-text);white-space:pre-wrap;overflow-wrap:anywhere}
 `;
 
   const applyLookAttrs = (elNode, look, dark) => {

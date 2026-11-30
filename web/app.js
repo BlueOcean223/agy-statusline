@@ -8,6 +8,7 @@
   const convSelect = $('conv-select');
   const livePill = $('live-pill');
   const liveLabel = $('live-label');
+  const connBanner = $('conn-banner');
   const stripBox = $('strip-box');
   const stripEl = $('status-strip');
   const toggleStripBtn = $('btn-toggle-strip');
@@ -2084,7 +2085,9 @@
     const wrap = $('health-banner-wrap');
     if (!enBtn && !wrap) return;
     try {
-      const j = await (await fetch('/api/live-status', { cache: 'no-store' })).json();
+      const res = await fetch('/api/live-status', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const j = await res.json();
       liveStatus = j;
       if (enBtn) {
         const zhOn = $('cfg-zh') ? $('cfg-zh').checked : !!j.uiZh;
@@ -2093,11 +2096,61 @@
       }
       renderHealthBanner();
     } catch (e) {
-      if (wrap) wrap.innerHTML = '<div class="diag-card">live status unavailable</div>';
+      if (wrap) wrap.innerHTML = `<div class="diag-card">暂时无法读取运行状态（${esc(e.message || '连接失败')}），恢复后会自动刷新</div>`;
     }
   }
 
   // ---------------------------------------------------------------- main poll loop
+  const PANEL_ACTIVE_MS = 1500;
+  const PANEL_IDLE_MS = 12000;
+  const PANEL_ERR_MS = 5000;
+  const PANEL_INTERACT_WINDOW_MS = 60000;
+  let panelHover = false;
+  let panelInteractedAt = Date.now();
+  let lastPollAt = 0;
+  let panelConnErr = null;
+
+  function setConnError(msg) {
+    if (msg) {
+      panelConnErr = msg;
+      livePill.classList.remove('running');
+      livePill.classList.add('offline');
+      liveLabel.textContent = '重连中';
+      if (connBanner) {
+        connBanner.textContent = `暂时连不上 sidecar（${msg}），正在自动重试…`;
+        connBanner.classList.remove('hidden');
+      }
+      return;
+    }
+    if (!panelConnErr) return;
+    panelConnErr = null;
+    livePill.classList.remove('offline');
+    if (connBanner) {
+      connBanner.textContent = '';
+      connBanner.classList.add('hidden');
+    }
+    if (last) {
+      const running = !!barView(last).main.running;
+      livePill.classList.toggle('running', running);
+      liveLabel.textContent = last.activity || (running ? '运行中' : '空闲');
+    }
+    if (activeTab === 'settings') updateLiveStatus();
+  }
+
+  function isPanelRunning() {
+    return !!(last && barView(last).main.running);
+  }
+
+  function isPanelAttended() {
+    return panelHover || (Date.now() - panelInteractedAt < PANEL_INTERACT_WINDOW_MS);
+  }
+
+  function nextPollDelay() {
+    if (panelConnErr) return PANEL_ERR_MS;
+    if (isPanelRunning() || isPanelAttended()) return PANEL_ACTIVE_MS;
+    return PANEL_IDLE_MS;
+  }
+
   function renderPanels(p, force = false) {
     const turnsTotal = p.turnsTotal ?? p.turns?.length ?? 0;
     turnsCountEl.textContent = turnsTotal ? String(turnsTotal) : '';
@@ -2117,14 +2170,20 @@
   }
 
   async function pollOnce() {
+    lastPollAt = Date.now();
     try {
       const convId = selectedConvId;
       const qs = new URLSearchParams();
       if (convId) qs.set('conversationId', convId);
       const res = await fetch(`/api/panel?${qs}`, { cache: 'no-store' });
-      if (!res.ok) return;
+      if (!res.ok) {
+        setConnError('HTTP ' + res.status);
+        return;
+      }
       const text = await res.text();
       if (convId !== selectedConvId) return;
+      // Clear any transient disconnect banner even if the recovered payload matches `lastJson`.
+      setConnError(null);
       if (text === lastJson) return;
       lastJson = text;
       const p = JSON.parse(text);
@@ -2145,6 +2204,7 @@
       renderStrip(p);
       renderPanels(p, false);
     } catch (err) {
+      setConnError(err?.message || '连接中断');
       console.error('statusline poll failed:', err);
     }
   }
@@ -2152,6 +2212,15 @@
   let pollRun = null;
   let pollQueued = null;
   let pollTimer = 0;
+  function scheduleNextPoll() {
+    clearTimeout(pollTimer);
+    pollTimer = 0;
+    if (document.hidden) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = 0;
+      if (!document.hidden) poll();
+    }, nextPollDelay());
+  }
   function poll() {
     if (pollRun) {
       pollQueued ??= pollRun.then(() => { pollQueued = null; return poll(); });
@@ -2161,15 +2230,43 @@
     pollTimer = 0;
     pollRun = pollOnce().finally(() => {
       pollRun = null;
-      pollTimer = setTimeout(() => {
-        pollTimer = 0;
-        if (!document.hidden) poll();
-      }, 1500);
+      scheduleNextPoll();
     });
     return pollRun;
   }
+  function wakePanelPoll(forceNow = false) {
+    panelInteractedAt = Date.now();
+    if (document.hidden) return;
+    if (forceNow || panelConnErr || Date.now() - lastPollAt >= PANEL_ACTIVE_MS) {
+      poll();
+    } else if (pollTimer) {
+      scheduleNextPoll();
+    }
+  }
+  document.addEventListener('mouseenter', () => {
+    panelHover = true;
+    wakePanelPoll(false);
+  });
+  document.addEventListener('mousemove', () => {
+    panelHover = true;
+    panelInteractedAt = Date.now();
+    if (!document.hidden && (panelConnErr || Date.now() - lastPollAt >= PANEL_ACTIVE_MS)) {
+      poll();
+    }
+  }, { passive: true });
+  document.addEventListener('mouseleave', () => {
+    panelHover = false;
+  });
+  document.addEventListener('pointerdown', () => wakePanelPoll(false));
+  document.addEventListener('keydown', () => wakePanelPoll(false));
+  window.addEventListener('focus', () => wakePanelPoll(false));
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) poll();
+    if (document.hidden) {
+      clearTimeout(pollTimer);
+      pollTimer = 0;
+    } else {
+      wakePanelPoll(true);
+    }
   });
 
   poll();
@@ -2177,9 +2274,11 @@
   // Preload full history once in background so Overview gets weekly quota forecasts immediately
   // and Usage's standalone heatmap is ready without blocking initial paint.
   loadHeatmapData(true);
-  setInterval(refreshUpdateStatus, 60000);
   setInterval(() => {
-    if (!document.hidden) {
+    if (!document.hidden) refreshUpdateStatus();
+  }, 60000);
+  setInterval(() => {
+    if (!document.hidden && (isPanelRunning() || isPanelAttended())) {
       if (activeTab === 'usage' && !usageDayDate) {
         loadUsage(true);
         if (usageSpan !== 'all') loadHeatmapData(true);

@@ -13,6 +13,14 @@
 - **针对无限历史对话优化周期性目录扫描与锁内拷贝开销（适配 Antigravity 2.35+ / CLI 1.5.15+ 移除 500 条本地清理上限）**：
   - 引入带 2 秒防竞态缓冲（racy-mtime guard）的目录 `mtime` 检测（`DirStamp`）与单趟合并 `-wal` 元数据的对话库目录扫描（`scan_conv_dir`），避免对冷历史库发出无效的 `.db-wal` `stat()`。
   - `brain/`（30 秒）、`annotations/`（10 秒）、`agy CLI` 后台扫描（30 秒）与桌面端 `conversations/` 列表查询（`/api/usage` 及调价日每 5 秒刷新）在目录 `mtime` 未变且已稳定时跳过 `read_dir`，仅对热集合（近期活跃、已加载、含 `-wal`、新建待落盘或上次读取失败的对话）做增量 `stat()`，并保留 5–10 分钟及跨日全量对账兜底；`annotations/` 与 `brain/` 改为写时复制（`Arc`）索引传入锁外扫描并按增量回写，消除引擎持锁期间每 10 秒全量克隆标题表的开销；`agy CLI` 无变更周期直接复用缓存的日聚合结果。
+- **修复 `/btw` 旁支与 Fork 分叉对话重复计费（参考 `agy-zh-pack` v2.0.13）**：
+  - 实时引擎、今日花费汇总与持久化账本（`usage-history.json`）现在按步骤时间戳、`responseId` 与 `executionId` 识别 `/btw`（`SIDE_QUESTION`）及 Fork 从原对话继承的前缀调用；单对话累计仅统计分支自身新增调用，今日合计与每日记录跨对话去重（并允许已确认的副本会话修正早先偏高的今日计数），同时缺失 transcript 时间戳的继承步骤会自动从 `<id>.db` 的 `steps` 表回退定日；`SIDE_QUESTION` 也不再被误归为子代理。
+- **修复状态栏模型名误报黄字与窄窗格 `running` 折行（参考 `agy-zh-pack` v2.0.21）**：
+  - `modelMismatch` 改为仅比对 Gemini / Claude，统一 `.` 与 `-`，放行 Claude 推理强度后缀（如 `Claude Opus 5.5` ↔ `claude-opus-5-5-high`），不再对 `Orchestrator` / `GPT-OSS` 误标黄；仍能捕获真实的灰测或模型替换（如 `gemini-3.8-flash-n`）。
+  - `running` 与子代理行末尾状态改由零基准宽度的 `.fill` 槽位包裹，窄窗格行尾空间不足时平滑裁切，不再在 `plain` / `pill` / `powerline` 外形下折出一行空白占位；悬停提示（`.TIP`）改用 `white-space: pre-wrap` 以保留连续空格与缩进对齐。
+- **侧边面板空闲轮询降频与断连自动恢复提示（参考 `agy-zh-pack` v2.0.23 / `38438f0`）**：
+  - 对话空闲且鼠标离开面板超过 60 秒时，`/api/panel` 轮询自动从 1.5 秒降频至 12 秒并暂停后台热力图刷新；页面隐藏时停止定时器；鼠标移入、点击、按键或重新聚焦时立即刷新。
+  - `/api/panel` 或 `/api/live-status` 暂时连不上 sidecar（如重启或回环抖动返回 502）时显示重连提示横幅，连接恢复后即使返回内容未变也立即自动清除。
 
 ## [v0.5.2] - 2026-11-27
 

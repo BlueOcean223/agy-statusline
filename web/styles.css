@@ -226,6 +226,20 @@ a:hover { text-decoration: underline; }
   color: var(--success);
   font-weight: 600;
 }
+.live-pill.offline {
+  background: var(--q-err-c);
+  color: var(--error);
+  font-weight: 600;
+}
+.conn-banner {
+  margin-bottom: 10px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  background: var(--q-err-c);
+  color: var(--error);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
 .live-dot {
   position: relative;
   width: 6px;
