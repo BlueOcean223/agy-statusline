@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [v0.5.3] - 2026-11-30
+
 ### 改进与修复 (Fixed & Improved)
 - **对齐 Antigravity 2.36.0 浮动输入框、`/btw` 侧边提问与模型选择器**：
   - 最大化侧边栏中展开的浮动输入框（`aux-pane-floating-composer`）不再被注入无背景的状态栏，也不再干扰主窗格的输入框计数与会话归属识别。
@@ -118,7 +120,8 @@
 - 统一由实时引擎驱动右侧辅助面板，移除旧版 transcript 桥接代码。
 - 修复 Antigravity 重启后查找未加载对话、按模型列表匹配首页额度组、跟随系统明暗主题、`language_server` 断开后自动退出以及面板轮询同步等问题。
 
-[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.3...HEAD
+[v0.5.3]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.2...v0.5.3
 [v0.5.2]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.1...v0.5.2
 [v0.5.1]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.0...v0.5.1
 [v0.5.0]: https://github.com/BlueOcean223/agy-statusline/compare/v0.4.0...v0.5.0
