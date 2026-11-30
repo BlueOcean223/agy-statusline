@@ -18,12 +18,15 @@ use crate::cli_usage::{CliScanner, CliSnapshot, apply_cli_delta};
 use crate::config::{
     Config, OnlinePrices, find_app_data_dir, find_cli_data_dir, find_plugin_data_dir, load_config, write_atomic,
 };
-use crate::convdb::{self, ConvMeta, DbSig};
+use crate::convdb::{self, ConvMeta, DbSig, DirStamp};
 use crate::day::LocalDay;
 use crate::git::GitInfo;
 use crate::ls::LsClient;
 use crate::pricing::{Pricer, day_sum};
-use crate::transcript::{Annotation, ReadPos, Transcript, TranscriptChunk};
+use crate::transcript::{
+    Annotation, AnnotationsScanPlan, AnnotationsScanResult, BrainScanPlan, BrainScanResult, ReadPos, Transcript,
+    TranscriptChunk,
+};
 use crate::usage::{
     AccountInfo, DayRecord, QuotaBucketSample, QuotaSamples, UsageHistory, account_from_user_status, disk_day_calls,
     load_history, load_samples, maybe_replay_samples, needs_backfill, price_recorded_day, quota_group_id, run_backfill,
@@ -709,9 +712,16 @@ pub struct Engine {
     account: Option<AccountInfo>,
     user_status_at: Option<Instant>,
     summaries_at: Option<Instant>,
-    /// Conversation id → transcript mtime, from `brain/` (see `transcript::scan_brain`).
+    /// Conversation id → transcript mtime, from `brain/` (see `transcript::scan_brain_plan`).
     disk: HashMap<String, i64>,
+    /// Copy-on-write key set of `disk`, shared with off-lock incremental `brain/` scans.
+    disk_ids: Arc<HashSet<String>>,
     disk_at: Option<Instant>,
+    disk_full_at: Option<Instant>,
+    disk_stamp: DirStamp,
+    disk_day: String,
+    /// Newly added `brain/<id>/` directories whose `transcript.jsonl` had not appeared yet.
+    disk_pending_new: HashMap<String, Instant>,
     /// Candidate subagent ids from transcripts already probed (see `plan_hints`).
     probed_hints: HashSet<String>,
     /// Workspace path → (when read, git status).
@@ -722,7 +732,13 @@ pub struct Engine {
     quota_poke: bool,
     /// Conversation id → (annotation file mtime, title and last view), refreshed every 10s.
     annotations: HashMap<String, (i64, Annotation)>,
+    /// Copy-on-write mtime index of `annotations`, shared with off-lock scans without cloning titles.
+    annotation_mtimes: Arc<HashMap<String, i64>>,
+    /// Most recently viewed annotation IDs, re-stat'd even when `annotations/` dir mtime is unchanged.
+    annotations_recent: Vec<String>,
     annotations_at: Option<Instant>,
+    annotations_full_at: Option<Instant>,
+    annotations_stamp: DirStamp,
     /// Conversations whose last read failed (no database yet), retried after a backoff.
     failed: HashMap<String, Instant>,
     evict_at: Option<Instant>,
@@ -749,14 +765,23 @@ impl Engine {
             user_status_at: None,
             summaries_at: None,
             disk: HashMap::new(),
+            disk_ids: Arc::new(HashSet::new()),
             disk_at: None,
+            disk_full_at: None,
+            disk_stamp: DirStamp::default(),
+            disk_day: String::new(),
+            disk_pending_new: HashMap::new(),
             probed_hints: HashSet::new(),
             git: HashMap::new(),
             last_error: None,
             summaries_poke: false,
             quota_poke: false,
             annotations: HashMap::new(),
+            annotation_mtimes: Arc::new(HashMap::new()),
+            annotations_recent: Vec::new(),
             annotations_at: None,
+            annotations_full_at: None,
+            annotations_stamp: DirStamp::default(),
             failed: HashMap::new(),
             evict_at: None,
             evict_day: String::new(),

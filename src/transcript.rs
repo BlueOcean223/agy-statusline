@@ -3,14 +3,14 @@
 //!   and the tool calls each planner step made (to label a turn). Read incrementally from a byte offset.
 //! - `annotations/<id>.pbtxt`: the conversation title and when the user last looked at it.
 
-use crate::convdb::mtime_ms;
+use crate::convdb::{DirStamp, mtime_ms};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug, Default)]
 pub struct StepMarkers {
@@ -357,25 +357,274 @@ pub fn scan_brain(app_data: &Path) -> HashMap<String, i64> {
     out
 }
 
-/// Titles and last-view times of all top-level conversations, re-reading only annotation files
-/// whose mtime changed since `prev`.
-pub fn scan_annotations(
-    app_data: &Path,
-    mut prev: HashMap<String, (i64, Annotation)>,
-) -> HashMap<String, (i64, Annotation)> {
-    let mut out = HashMap::new();
-    let Ok(rd) = fs::read_dir(app_data.join("annotations")) else { return out };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        let Some(id) = name.strip_suffix(".pbtxt").filter(|n| is_uuid(n)) else { continue };
-        let mtime = e.metadata().map(|m| mtime_ms(&m)).unwrap_or(0);
-        let ann = match prev.remove(id) {
-            Some((m, a)) if m == mtime => a,
-            _ => read_annotation(app_data, id).unwrap_or_default(),
-        };
-        out.insert(id.to_string(), (mtime, ann));
+/// Off-lock scan plan for `<app_data>/brain/`.
+pub(crate) enum BrainScanPlan {
+    /// Full `read_dir` + `stat(transcript.jsonl)` on every UUID directory.
+    Full,
+    /// Checks `brain/` dir mtime; skips `read_dir` if unchanged and settled, otherwise discovers
+    /// added/removed UUID directories and only `stat`s newly added + `hot` directories.
+    Incremental { prev_stamp: DirStamp, known: Arc<HashSet<String>>, hot: Vec<String> },
+}
+
+/// Result of executing a [`BrainScanPlan`] off-lock, merged into `Engine` under lock.
+pub(crate) struct BrainScanResult {
+    pub stamp: DirStamp,
+    pub full: bool,
+    pub updated: HashMap<String, i64>,
+    pub removed: Vec<String>,
+    /// Newly added UUID directories whose `transcript.jsonl` did not exist yet (`mtime == 0`).
+    pub pending_new: Vec<String>,
+    #[cfg(test)]
+    pub dir_read: bool,
+    #[cfg(test)]
+    pub stat_count: usize,
+}
+
+pub(crate) fn scan_brain_plan(app_data: &Path, plan: BrainScanPlan) -> BrainScanResult {
+    let brain_dir = app_data.join("brain");
+    match plan {
+        BrainScanPlan::Full => {
+            let stamp = DirStamp::capture(&brain_dir);
+            let updated = scan_brain(app_data);
+            #[cfg(test)]
+            let stat_count = updated.len();
+            BrainScanResult {
+                stamp,
+                full: true,
+                updated,
+                removed: Vec::new(),
+                pending_new: Vec::new(),
+                #[cfg(test)]
+                dir_read: true,
+                #[cfg(test)]
+                stat_count,
+            }
+        }
+        BrainScanPlan::Incremental { prev_stamp, known, hot } => {
+            if prev_stamp.is_unchanged(&brain_dir) {
+                let mut updated = HashMap::new();
+                #[cfg(test)]
+                let mut stat_count = 0usize;
+                for id in hot {
+                    #[cfg(test)]
+                    {
+                        stat_count += 1;
+                    }
+                    match fs::metadata(transcript_path(app_data, &id)) {
+                        Ok(m) => {
+                            updated.insert(id, mtime_ms(&m));
+                        }
+                        Err(_) if known.contains(&id) => {
+                            updated.insert(id, 0);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                return BrainScanResult {
+                    stamp: prev_stamp,
+                    full: false,
+                    updated,
+                    removed: Vec::new(),
+                    pending_new: Vec::new(),
+                    #[cfg(test)]
+                    dir_read: false,
+                    #[cfg(test)]
+                    stat_count,
+                };
+            }
+
+            let stamp = DirStamp::capture(&brain_dir);
+            let rd = match fs::read_dir(&brain_dir) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    let removed =
+                        if e.kind() == ErrorKind::NotFound { known.iter().cloned().collect() } else { Vec::new() };
+                    return BrainScanResult {
+                        stamp,
+                        full: false,
+                        updated: HashMap::new(),
+                        removed,
+                        pending_new: Vec::new(),
+                        #[cfg(test)]
+                        dir_read: false,
+                        #[cfg(test)]
+                        stat_count: 0,
+                    };
+                }
+            };
+            let mut present = HashSet::new();
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if is_uuid(&name) {
+                    present.insert(name);
+                }
+            }
+            let removed: Vec<String> = known.iter().filter(|id| !present.contains(*id)).cloned().collect();
+            let mut to_stat: HashSet<String> = present.iter().filter(|id| !known.contains(*id)).cloned().collect();
+            for id in hot {
+                if present.contains(&id) {
+                    to_stat.insert(id);
+                }
+            }
+            let mut updated = HashMap::with_capacity(to_stat.len());
+            let mut pending_new = Vec::new();
+            #[cfg(test)]
+            let stat_count = to_stat.len();
+            for id in to_stat {
+                let is_new = !known.contains(&id);
+                let mtime = fs::metadata(transcript_path(app_data, &id)).map(|m| mtime_ms(&m)).unwrap_or(0);
+                if is_new && mtime == 0 {
+                    pending_new.push(id.clone());
+                }
+                updated.insert(id, mtime);
+            }
+            BrainScanResult {
+                stamp,
+                full: false,
+                updated,
+                removed,
+                pending_new,
+                #[cfg(test)]
+                dir_read: true,
+                #[cfg(test)]
+                stat_count,
+            }
+        }
     }
-    out
+}
+
+/// Off-lock scan plan for `<app_data>/annotations/*.pbtxt`.
+pub(crate) enum AnnotationsScanPlan {
+    /// Full `read_dir` over `annotations/`, re-reading only files whose mtime differs from `known`.
+    Full { known: Arc<HashMap<String, i64>> },
+    /// Checks `annotations/` dir mtime; skips `read_dir` when unchanged and settled (checking only
+    /// `hot` IDs), otherwise performs a full `read_dir` delta against `known`.
+    Incremental { prev_stamp: DirStamp, known: Arc<HashMap<String, i64>>, hot: Vec<String> },
+}
+
+/// Result of executing an [`AnnotationsScanPlan`] off-lock, merged into `Engine` under lock.
+pub(crate) struct AnnotationsScanResult {
+    pub stamp: DirStamp,
+    pub full: bool,
+    /// Only entries newly added or whose file mtime changed.
+    pub updated: HashMap<String, (i64, Annotation)>,
+    /// Entries removed from `annotations/`.
+    pub removed: Vec<String>,
+    #[cfg(test)]
+    pub dir_read: bool,
+    #[cfg(test)]
+    pub files_read: usize,
+}
+
+fn entry_mtime_ms(entry: &fs::DirEntry, path: &Path) -> i64 {
+    let meta = match entry.metadata() {
+        Ok(m) if !m.file_type().is_symlink() => Ok(m),
+        _ => fs::metadata(path),
+    };
+    meta.map(|m| mtime_ms(&m)).unwrap_or(0)
+}
+
+/// Scans `annotations/*.pbtxt` incrementally, returning only added/modified entries and removed
+/// IDs so the engine never clones its full annotations map under lock.
+pub(crate) fn scan_annotations_plan(app_data: &Path, plan: AnnotationsScanPlan) -> AnnotationsScanResult {
+    let ann_dir = app_data.join("annotations");
+    let known = match plan {
+        AnnotationsScanPlan::Full { known } => known,
+        AnnotationsScanPlan::Incremental { prev_stamp, known, hot } => {
+            if prev_stamp.is_unchanged(&ann_dir) {
+                let mut updated = HashMap::new();
+                let mut removed = Vec::new();
+                #[cfg(test)]
+                let mut files_read = 0usize;
+                for id in hot {
+                    let path = ann_dir.join(format!("{id}.pbtxt"));
+                    match fs::metadata(&path) {
+                        Ok(m) => {
+                            let mtime = mtime_ms(&m);
+                            if known.get(&id) != Some(&mtime) {
+                                let ann = read_annotation(app_data, &id).unwrap_or_default();
+                                #[cfg(test)]
+                                {
+                                    files_read += 1;
+                                }
+                                updated.insert(id, (mtime, ann));
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            if known.contains_key(&id) {
+                                removed.push(id);
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                return AnnotationsScanResult {
+                    stamp: prev_stamp,
+                    full: false,
+                    updated,
+                    removed,
+                    #[cfg(test)]
+                    dir_read: false,
+                    #[cfg(test)]
+                    files_read,
+                };
+            }
+            known
+        }
+    };
+
+    let stamp = DirStamp::capture(&ann_dir);
+    let rd = match fs::read_dir(&ann_dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            let (full, removed) = if e.kind() == ErrorKind::NotFound {
+                (true, known.keys().cloned().collect())
+            } else {
+                (false, Vec::new())
+            };
+            return AnnotationsScanResult {
+                stamp,
+                full,
+                updated: HashMap::new(),
+                removed,
+                #[cfg(test)]
+                dir_read: false,
+                #[cfg(test)]
+                files_read: 0,
+            };
+        }
+    };
+
+    let mut present = HashSet::new();
+    let mut updated = HashMap::new();
+    #[cfg(test)]
+    let mut files_read = 0usize;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".pbtxt").filter(|n| is_uuid(n)) else { continue };
+        let path = e.path();
+        let mtime = entry_mtime_ms(&e, &path);
+        present.insert(id.to_string());
+        if known.get(id) != Some(&mtime) {
+            let ann = read_annotation(app_data, id).unwrap_or_default();
+            #[cfg(test)]
+            {
+                files_read += 1;
+            }
+            updated.insert(id.to_string(), (mtime, ann));
+        }
+    }
+    let removed = known.keys().filter(|id| !present.contains(*id)).cloned().collect();
+    AnnotationsScanResult {
+        stamp,
+        full: true,
+        updated,
+        removed,
+        #[cfg(test)]
+        dir_read: true,
+        #[cfg(test)]
+        files_read,
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -620,6 +869,136 @@ mod tests {
 
         let bad_id = read_checkpoint(&root, "../etc/passwd");
         assert!(bad_id["err"].as_str().unwrap().contains("无效"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incremental_brain_scan_skips_cold_dirs_and_tracks_pending_new() {
+        let root = std::env::temp_dir().join(format!("agy-brain-incr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cold = "00000000-0000-4000-8000-0000000000b1";
+        let hot = "00000000-0000-4000-8000-0000000000b2";
+        let fresh = "00000000-0000-4000-8000-0000000000b3";
+
+        for id in [cold, hot] {
+            let p = transcript_path(&root, id);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "{}\n").unwrap();
+        }
+
+        let r1 = scan_brain_plan(&root, BrainScanPlan::Full);
+        assert!(r1.full && r1.dir_read);
+        assert_eq!(r1.stat_count, 2);
+        assert!(r1.updated[cold] > 0 && r1.updated[hot] > 0);
+        let mut stamp = r1.stamp;
+        stamp.force_settled();
+        let mut known: HashSet<String> = r1.updated.keys().cloned().collect();
+
+        // Settled unchanged `brain/`: skips `read_dir` and stats only `hot` (never `cold`).
+        let hot_path = transcript_path(&root, hot);
+        let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::File::options().write(true).open(&hot_path).unwrap().set_modified(bumped).unwrap();
+        let r2 = scan_brain_plan(
+            &root,
+            BrainScanPlan::Incremental { prev_stamp: stamp, known: Arc::new(known.clone()), hot: vec![hot.into()] },
+        );
+        assert!(!r2.dir_read);
+        assert_eq!(r2.stat_count, 1);
+        assert!(r2.updated[hot] > r1.updated[hot]);
+        assert!(!r2.updated.contains_key(cold));
+
+        // New conversation dir appears before its `transcript.jsonl` is flushed: `read_dir` runs,
+        // `cold` is still NOT stat'd, and `fresh` is reported in `pending_new`.
+        fs::create_dir_all(root.join("brain").join(fresh)).unwrap();
+        stamp.force_stale();
+        let r3 = scan_brain_plan(
+            &root,
+            BrainScanPlan::Incremental { prev_stamp: stamp, known: Arc::new(known.clone()), hot: vec![hot.into()] },
+        );
+        assert!(r3.dir_read);
+        assert_eq!(r3.stat_count, 2, "only `fresh` + `hot` should be stat'd, not `cold`");
+        assert_eq!(r3.updated.get(fresh), Some(&0));
+        assert_eq!(r3.pending_new, vec![fresh.to_string()]);
+        assert!(!r3.updated.contains_key(cold));
+        known.insert(fresh.into());
+
+        // Deleting `cold` removes it on the next directory scan.
+        fs::remove_dir_all(root.join("brain").join(cold)).unwrap();
+        stamp.force_stale();
+        let r4 = scan_brain_plan(
+            &root,
+            BrainScanPlan::Incremental { prev_stamp: stamp, known: Arc::new(known), hot: vec![hot.into()] },
+        );
+        assert_eq!(r4.removed, vec![cold.to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incremental_annotations_scan_skips_readdir_and_reads_only_changed_files() {
+        let root = std::env::temp_dir().join(format!("agy-ann-incr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ann_dir = root.join("annotations");
+        fs::create_dir_all(&ann_dir).unwrap();
+
+        let cold = "00000000-0000-4000-8000-0000000000c1";
+        let hot = "00000000-0000-4000-8000-0000000000c2";
+        let added = "00000000-0000-4000-8000-0000000000c3";
+        fs::write(ann_dir.join(format!("{cold}.pbtxt")), "title: \"Cold\"\n").unwrap();
+        fs::write(ann_dir.join(format!("{hot}.pbtxt")), "title: \"Hot\"\n").unwrap();
+
+        let r1 = scan_annotations_plan(&root, AnnotationsScanPlan::Full { known: Arc::new(HashMap::new()) });
+        assert!(r1.full && r1.dir_read);
+        assert_eq!(r1.files_read, 2);
+        let mut known: HashMap<String, i64> = r1.updated.iter().map(|(k, (mt, _))| (k.clone(), *mt)).collect();
+        let mut stamp = r1.stamp;
+        stamp.force_settled();
+
+        // Settled and unchanged: 0 `read_dir`, 0 files read.
+        let r2 = scan_annotations_plan(
+            &root,
+            AnnotationsScanPlan::Incremental {
+                prev_stamp: stamp,
+                known: Arc::new(known.clone()),
+                hot: vec![hot.into()],
+            },
+        );
+        assert!(!r2.dir_read);
+        assert_eq!(r2.files_read, 0);
+        assert!(r2.updated.is_empty() && r2.removed.is_empty());
+
+        // In-place update to `hot` is detected without `read_dir`.
+        let hot_path = ann_dir.join(format!("{hot}.pbtxt"));
+        fs::write(&hot_path, "title: \"Hot Updated\"\n").unwrap();
+        let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::File::options().write(true).open(&hot_path).unwrap().set_modified(bumped).unwrap();
+        let r3 = scan_annotations_plan(
+            &root,
+            AnnotationsScanPlan::Incremental {
+                prev_stamp: stamp,
+                known: Arc::new(known.clone()),
+                hot: vec![hot.into()],
+            },
+        );
+        assert!(!r3.dir_read);
+        assert_eq!(r3.files_read, 1);
+        assert_eq!(r3.updated[hot].1.title, "Hot Updated");
+        known.insert(hot.into(), r3.updated[hot].0);
+
+        // Directory changed (add `added`, delete `cold`): re-reads ONLY `added`, not unchanged `hot`.
+        fs::write(ann_dir.join(format!("{added}.pbtxt")), "title: \"Added\"\n").unwrap();
+        fs::remove_file(ann_dir.join(format!("{cold}.pbtxt"))).unwrap();
+        stamp.force_stale();
+        let r4 = scan_annotations_plan(
+            &root,
+            AnnotationsScanPlan::Incremental { prev_stamp: stamp, known: Arc::new(known), hot: vec![hot.into()] },
+        );
+        assert!(r4.dir_read && r4.full);
+        assert_eq!(r4.files_read, 1);
+        assert_eq!(r4.updated.len(), 1);
+        assert_eq!(r4.updated[added].1.title, "Added");
+        assert_eq!(r4.removed, vec![cold.to_string()]);
 
         let _ = fs::remove_dir_all(&root);
     }

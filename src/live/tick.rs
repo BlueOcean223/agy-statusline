@@ -26,7 +26,16 @@ pub(super) const LOAD_ROUNDS: usize = 4;
 const FAIL_BACKOFF: Duration = Duration::from_secs(60);
 /// Transcript lines for new records are usually flushed within seconds; stop retrying after this.
 const RESYNC_WINDOW: Duration = Duration::from_secs(600);
+const BRAIN_EVERY: Duration = Duration::from_secs(30);
+/// Full `brain/` reconciliation sweep even when `brain/` directory mtime has not changed.
+const BRAIN_FULL_EVERY: Duration = Duration::from_secs(600);
+/// Keep re-checking newly created `brain/<id>/` dirs until their `transcript.jsonl` appears.
+const BRAIN_PENDING_WINDOW: Duration = Duration::from_secs(300);
 const ANNOTATIONS_EVERY: Duration = Duration::from_secs(10);
+/// Full `annotations/` reconciliation sweep even when `annotations/` directory mtime has not changed.
+const ANNOTATIONS_FULL_EVERY: Duration = Duration::from_secs(300);
+/// Number of most-recently-viewed annotation files checked on hot-only incremental ticks.
+const ANNOTATIONS_HOT_RECENT: usize = 20;
 const EVICT_EVERY: Duration = Duration::from_secs(60);
 /// Conversations not needed for today's cost or on screen are dropped after this long unused.
 const EVICT_IDLE: Duration = Duration::from_secs(600);
@@ -63,16 +72,16 @@ pub(super) struct StatusPlan {
     summaries: bool,
     quota: bool,
     user_status: bool,
-    disk: bool,
-    annotations: Option<HashMap<String, (i64, Annotation)>>,
+    disk: Option<BrainScanPlan>,
+    annotations: Option<AnnotationsScanPlan>,
 }
 
 pub(super) struct StatusFetched {
     summaries: Option<Result<Value, String>>,
     quota: Option<Result<Value, String>>,
     user_status: Option<Option<Value>>,
-    disk: Option<HashMap<String, i64>>,
-    annotations: Option<HashMap<String, (i64, Annotation)>>,
+    disk: Option<BrainScanResult>,
+    annotations: Option<AnnotationsScanResult>,
 }
 
 impl StatusPlan {
@@ -82,8 +91,8 @@ impl StatusPlan {
             summaries: self.summaries.then(|| ls.call("GetAllCascadeTrajectories", &json!({}))),
             quota: self.quota.then(|| ls.call("RetrieveUserQuotaSummary", &json!({}))),
             user_status: self.user_status.then(|| ls.call("GetUserStatus", &json!({})).ok()),
-            disk: self.disk.then(|| crate::transcript::scan_brain(&self.app_data)),
-            annotations: self.annotations.map(|prev| crate::transcript::scan_annotations(&self.app_data, prev)),
+            disk: self.disk.map(|plan| crate::transcript::scan_brain_plan(&self.app_data, plan)),
+            annotations: self.annotations.map(|plan| crate::transcript::scan_annotations_plan(&self.app_data, plan)),
         }
     }
 }
@@ -187,6 +196,115 @@ impl Engine {
         }
     }
 
+    fn plan_brain(&self) -> Option<BrainScanPlan> {
+        if !self.disk_at.is_none_or(|t| t.elapsed() >= BRAIN_EVERY) {
+            return None;
+        }
+        let clock = Clock::read();
+        let today = clock.today.key();
+        if self.disk_full_at.is_none_or(|t| t.elapsed() >= BRAIN_FULL_EVERY) || self.disk_day != today {
+            return Some(BrainScanPlan::Full);
+        }
+        let midnight = clock.today.start_ms();
+        let mut hot: HashSet<String> = HashSet::new();
+        for (id, &mtime) in &self.disk {
+            if mtime >= midnight {
+                hot.insert(id.clone());
+            }
+        }
+        hot.extend(self.ls_loaded.iter().cloned());
+        hot.extend(self.convs.keys().cloned());
+        hot.extend(self.disk_pending_new.keys().cloned());
+        Some(BrainScanPlan::Incremental {
+            prev_stamp: self.disk_stamp,
+            known: Arc::clone(&self.disk_ids),
+            hot: hot.into_iter().collect(),
+        })
+    }
+
+    fn plan_annotations(&self) -> Option<AnnotationsScanPlan> {
+        if !self.annotations_at.is_none_or(|t| t.elapsed() >= ANNOTATIONS_EVERY) {
+            return None;
+        }
+        let known = Arc::clone(&self.annotation_mtimes);
+        if self.annotations_full_at.is_none_or(|t| t.elapsed() >= ANNOTATIONS_FULL_EVERY) {
+            return Some(AnnotationsScanPlan::Full { known });
+        }
+        let mut hot: HashSet<String> = self.ls_loaded.iter().cloned().collect();
+        hot.extend(self.convs.keys().cloned());
+        hot.extend(self.annotations_recent.iter().cloned());
+        Some(AnnotationsScanPlan::Incremental {
+            prev_stamp: self.annotations_stamp,
+            known,
+            hot: hot.into_iter().collect(),
+        })
+    }
+
+    fn apply_brain(&mut self, res: BrainScanResult, now: Instant) {
+        self.disk_at = Some(now);
+        self.disk_stamp = res.stamp;
+        self.disk_pending_new.retain(|_, t| t.elapsed() < BRAIN_PENDING_WINDOW);
+        if res.full {
+            self.disk = res.updated;
+            self.disk_ids = Arc::new(self.disk.keys().cloned().collect());
+            self.disk_full_at = Some(now);
+            self.disk_day = Clock::read().today.key();
+            self.disk_pending_new.retain(|id, _| self.disk.get(id).copied() == Some(0));
+            return;
+        }
+        let keys_changed = !res.removed.is_empty() || res.updated.keys().any(|k| !self.disk_ids.contains(k));
+        if keys_changed {
+            let ids = Arc::make_mut(&mut self.disk_ids);
+            for id in &res.removed {
+                self.disk.remove(id);
+                ids.remove(id);
+                self.disk_pending_new.remove(id);
+            }
+            for (id, mt) in res.updated {
+                if mt > 0 {
+                    self.disk_pending_new.remove(&id);
+                }
+                ids.insert(id.clone());
+                self.disk.insert(id, mt);
+            }
+        } else {
+            for (id, mt) in res.updated {
+                if mt > 0 {
+                    self.disk_pending_new.remove(&id);
+                }
+                self.disk.insert(id, mt);
+            }
+        }
+        for id in res.pending_new {
+            self.disk_pending_new.entry(id).or_insert(now);
+        }
+    }
+
+    fn apply_annotations(&mut self, res: AnnotationsScanResult, now: Instant) {
+        self.annotations_at = Some(now);
+        self.annotations_stamp = res.stamp;
+        if res.full {
+            self.annotations_full_at = Some(now);
+        }
+        if res.updated.is_empty() && res.removed.is_empty() {
+            return;
+        }
+        let mtimes = Arc::make_mut(&mut self.annotation_mtimes);
+        for id in res.removed {
+            self.annotations.remove(&id);
+            mtimes.remove(&id);
+        }
+        for (id, (mt, ann)) in res.updated {
+            mtimes.insert(id.clone(), mt);
+            self.annotations.insert(id, (mt, ann));
+        }
+        let mut ranked: Vec<(i64, &str)> =
+            self.annotations.iter().map(|(id, (_, a))| (a.viewed_ms, id.as_str())).collect();
+        ranked.sort_by(|a, b| b.cmp(a));
+        self.annotations_recent =
+            ranked.into_iter().take(ANNOTATIONS_HOT_RECENT).map(|(_, id)| id.to_string()).collect();
+    }
+
     pub(super) fn plan_status(&mut self) -> StatusPlan {
         self.tick_errors.clear();
         let busy = self.any_active() || !self.dirty.is_empty();
@@ -198,9 +316,8 @@ impl Engine {
             t.elapsed() >= Duration::from_secs(180) || (self.quota_poke && t.elapsed() >= QUOTA_AFTER_STOP_GAP)
         });
         let user_status = self.user_status_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(300));
-        let disk = self.disk_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
-        let annotations =
-            self.annotations_at.is_none_or(|t| t.elapsed() >= ANNOTATIONS_EVERY).then(|| self.annotations.clone());
+        let disk = self.plan_brain();
+        let annotations = self.plan_annotations();
         StatusPlan {
             ls: self.ls.clone(),
             app_data: self.app_data.clone(),
@@ -232,12 +349,10 @@ impl Engine {
             self.apply_user_status(j.as_ref());
         }
         if let Some(d) = f.disk {
-            self.disk = d;
-            self.disk_at = Some(now);
+            self.apply_brain(d, now);
         }
         if let Some(a) = f.annotations {
-            self.annotations = a;
-            self.annotations_at = Some(now);
+            self.apply_annotations(a, now);
         }
     }
 
@@ -1015,5 +1130,50 @@ mod tests {
         let mut t = Transcript::default();
         assert_eq!(t.apply(chunk), Some(true));
         assert!(t.steps.contains_key(&1));
+    }
+
+    #[test]
+    fn engine_status_scan_uses_incremental_plans_and_shares_cow_indexes() {
+        let data = TempData::new("status-incr");
+        let a = uuid(1);
+        data.write(&a, &[1]);
+        let ann_dir = data.0.join("annotations");
+        std::fs::create_dir_all(&ann_dir).unwrap();
+        std::fs::write(ann_dir.join(format!("{a}.pbtxt")), "title: \"First\"\nlast_user_view_time: { seconds: 100 }\n")
+            .unwrap();
+
+        let mut e = engine();
+        e.app_data = data.0.clone();
+        // Suppress LS RPCs so `plan_status().fetch()` exercises only disk + annotations scans.
+        let now = Instant::now();
+        e.summaries_at = Some(now);
+        e.quota_at = Some(now);
+        e.user_status_at = Some(now);
+
+        let p1 = e.plan_status();
+        assert!(matches!(p1.disk, Some(BrainScanPlan::Full)));
+        assert!(matches!(p1.annotations, Some(AnnotationsScanPlan::Full { .. })));
+        e.apply_status(p1.fetch());
+        assert!(e.disk.contains_key(&a));
+        assert_eq!(e.annotations[&a].1.title, "First");
+        assert_eq!(e.annotations_recent, vec![a.clone()]);
+
+        // Next refresh after settling: incremental plans run without `read_dir` and keep CoW `Arc`s shared.
+        e.disk_stamp.force_settled();
+        e.annotations_stamp.force_settled();
+        e.disk_at = None;
+        e.annotations_at = None;
+        let prev_disk_ids = Arc::clone(&e.disk_ids);
+        let prev_ann_mtimes = Arc::clone(&e.annotation_mtimes);
+
+        let p2 = e.plan_status();
+        assert!(matches!(p2.disk, Some(BrainScanPlan::Incremental { .. })));
+        assert!(matches!(p2.annotations, Some(AnnotationsScanPlan::Incremental { .. })));
+        let f2 = p2.fetch();
+        assert!(!f2.disk.as_ref().unwrap().dir_read);
+        assert!(!f2.annotations.as_ref().unwrap().dir_read);
+        e.apply_status(f2);
+        assert!(Arc::ptr_eq(&prev_disk_ids, &e.disk_ids));
+        assert!(Arc::ptr_eq(&prev_ann_mtimes, &e.annotation_mtimes));
     }
 }

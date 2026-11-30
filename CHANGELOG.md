@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### 改进与修复 (Fixed & Improved)
+- **对齐 Antigravity 2.36.0 浮动输入框、`/btw` 侧边提问与模型选择器**：
+  - 最大化侧边栏中展开的浮动输入框（`aux-pane-floating-composer`）不再被注入无背景的状态栏，也不再干扰主窗格的输入框计数与会话归属识别。
+  - `/btw` 侧边提问标签页（`side-question-tab-conversation`）现在可正确绑定自身的 `cascadeId` 展示独立状态栏；尚未发出首条消息的空白 `/btw` 或加载中的子代理标签页不会跨标签页误借用其他窗格的对话 ID。
+  - 首页回退条优先读取模型选择器的 `data-model-label` 属性（无该属性时排除 `.google-symbols` 图标节点），避免低额度或高成本上下文时把 `warning` / `speed` / `speed_2` 图标字面量拼入模型名；首页额度组匹配支持 `Orchestrator <模型>` 命名（如 `Orchestrator Claude Opus 5.5` 正确匹配第三方额度组）。
+- **同步 Antigravity 2.36.0 内置中文词典、正则规则与 `preload.js`**：内置 `i18n/zh-CN.json` 同步至 3,659 条、`i18n/zh-CN.rules.json` 同步至 133 条（来自 `agy-zh-pack` v2.0.23 / `d97b9d1`，覆盖 2.36.0 浮动输入框状态、设置搜索、git worktree 分叉、动态页、插件凭据与组织余额提示等新文案）；`web/preload.js` 同步官方 `sidecar_sdk` 新增的 `window.sidecar.auth.requestCredentialRefresh()`。
+- **针对无限历史对话优化周期性目录扫描与锁内拷贝开销（适配 Antigravity 2.35+ / CLI 1.5.15+ 移除 500 条本地清理上限）**：
+  - 引入带 2 秒防竞态缓冲（racy-mtime guard）的目录 `mtime` 检测（`DirStamp`）与单趟合并 `-wal` 元数据的对话库目录扫描（`scan_conv_dir`），避免对冷历史库发出无效的 `.db-wal` `stat()`。
+  - `brain/`（30 秒）、`annotations/`（10 秒）、`agy CLI` 后台扫描（30 秒）与桌面端 `conversations/` 列表查询（`/api/usage` 及调价日每 5 秒刷新）在目录 `mtime` 未变且已稳定时跳过 `read_dir`，仅对热集合（近期活跃、已加载、含 `-wal`、新建待落盘或上次读取失败的对话）做增量 `stat()`，并保留 5–10 分钟及跨日全量对账兜底；`annotations/` 与 `brain/` 改为写时复制（`Arc`）索引传入锁外扫描并按增量回写，消除引擎持锁期间每 10 秒全量克隆标题表的开销；`agy CLI` 无变更周期直接复用缓存的日聚合结果。
+
 ## [v0.5.2] - 2026-11-27
 
 ### 改进与修复 (Fixed & Improved)

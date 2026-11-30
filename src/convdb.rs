@@ -21,7 +21,52 @@ use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Safety margin before trusting an unchanged directory `mtime` to skip `read_dir`.
+/// Covers filesystems with 1-second timestamp resolution and kernel timer tick jitter.
+const DIR_SETTLE_MARGIN: Duration = Duration::from_secs(2);
+
+/// Tracks a directory's modification time so periodic scans can skip `read_dir` when no entries
+/// were added, removed, or renamed since the last settled listing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirStamp {
+    mtime: Option<SystemTime>,
+    /// True only when `mtime` was already at least [`DIR_SETTLE_MARGIN`] in the past when
+    /// captured (guards against same-second / same-tick updates missing a `read_dir`).
+    settled: bool,
+}
+
+impl DirStamp {
+    /// Captures `dir`'s modification time just before calling `fs::read_dir`.
+    pub(crate) fn capture(dir: &Path) -> Self {
+        let now = SystemTime::now();
+        let mtime = fs::metadata(dir).ok().and_then(|m| m.modified().ok());
+        let settled = mtime.is_some_and(|t| now.duration_since(t).is_ok_and(|d| d >= DIR_SETTLE_MARGIN));
+        Self { mtime, settled }
+    }
+
+    /// True when `self` is settled and `dir` still exists with the exact same modification time.
+    pub(crate) fn is_unchanged(&self, dir: &Path) -> bool {
+        if !self.settled {
+            return false;
+        }
+        let Some(prev) = self.mtime else { return false };
+        fs::metadata(dir).ok().and_then(|m| m.modified().ok()) == Some(prev)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_settled(&mut self) {
+        if self.mtime.is_some() {
+            self.settled = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_stale(&mut self) {
+        self.settled = false;
+    }
+}
 
 /// Changes whenever the database or its write-ahead log is written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,19 +75,34 @@ pub struct DbSig {
     pub len: u64,
 }
 
+/// One `<uuid>.db` entry discovered by a single `read_dir` pass over `conversations/`.
+pub(crate) struct ConvDirEntry {
+    pub fname: String,
+    pub cid: String,
+    pub path: PathBuf,
+    pub sig: Option<DbSig>,
+    pub has_wal: bool,
+}
+
 pub fn db_path(app_data: &Path, id: &str) -> PathBuf {
     app_data.join("conversations").join(format!("{id}.db"))
 }
 
-pub fn signature(app_data: &Path, id: &str) -> Option<DbSig> {
-    let db = db_path(app_data, id);
-    let main = fs::metadata(&db).ok()?;
+pub(crate) fn signature_at(db: &Path) -> Option<(DbSig, bool)> {
+    let main = fs::metadata(db).ok()?;
     let mut sig = DbSig { mtime_ms: mtime_ms(&main), len: main.len() };
-    if let Ok(wal) = fs::metadata(db.with_extension("db-wal")) {
+    let has_wal = if let Ok(wal) = fs::metadata(db.with_extension("db-wal")) {
         sig.mtime_ms = sig.mtime_ms.max(mtime_ms(&wal));
         sig.len += wal.len();
-    }
-    Some(sig)
+        true
+    } else {
+        false
+    };
+    Some((sig, has_wal))
+}
+
+pub fn signature(app_data: &Path, id: &str) -> Option<DbSig> {
+    signature_at(&db_path(app_data, id)).map(|(sig, _)| sig)
 }
 
 /// A file's modification time in Unix ms, 0 when unknown.
@@ -53,6 +113,56 @@ pub(crate) fn mtime_ms(m: &fs::Metadata) -> i64 {
 /// `<id>.db` names with a UUID stem; returns the stem.
 pub fn is_uuid_db(name: &str) -> Option<&str> {
     name.strip_suffix(".db").filter(|stem| crate::transcript::is_uuid(stem))
+}
+
+/// `<id>.db-wal` names with a UUID stem; returns the stem.
+pub(crate) fn is_uuid_wal(name: &str) -> Option<&str> {
+    name.strip_suffix(".db-wal").filter(|stem| crate::transcript::is_uuid(stem))
+}
+
+/// Lists `<uuid>.db` files in `conv_dir` with their signatures in one `read_dir` pass, folding
+/// `<uuid>.db-wal` metadata from the same listing so cold DBs never issue wasted `-wal` `stat`s.
+pub(crate) fn scan_conv_dir(conv_dir: &Path) -> Option<Vec<ConvDirEntry>> {
+    let rd = fs::read_dir(conv_dir).ok()?;
+    let mut dbs: Vec<(String, String, PathBuf, Option<DbSig>)> = Vec::new();
+    let mut wals: HashMap<String, DbSig> = HashMap::new();
+    for entry in rd.flatten() {
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if let Some(cid) = is_uuid_db(&fname).map(str::to_string) {
+            let path = entry.path();
+            let sig = entry_sig(&entry, &path);
+            dbs.push((fname, cid, path, sig));
+        } else if let Some(cid) = is_uuid_wal(&fname).map(str::to_string) {
+            let path = entry.path();
+            if let Some(sig) = entry_sig(&entry, &path) {
+                wals.insert(cid, sig);
+            }
+        }
+    }
+    Some(
+        dbs.into_iter()
+            .map(|(fname, cid, path, mut sig)| {
+                let has_wal = if let Some(wal) = wals.get(&cid) {
+                    if let Some(s) = sig.as_mut() {
+                        s.mtime_ms = s.mtime_ms.max(wal.mtime_ms);
+                        s.len += wal.len;
+                    }
+                    true
+                } else {
+                    false
+                };
+                ConvDirEntry { fname, cid, path, sig, has_wal }
+            })
+            .collect(),
+    )
+}
+
+fn entry_sig(entry: &fs::DirEntry, path: &Path) -> Option<DbSig> {
+    let meta = match entry.metadata() {
+        Ok(m) if !m.file_type().is_symlink() => m,
+        _ => fs::metadata(path).ok()?,
+    };
+    Some(DbSig { mtime_ms: mtime_ms(&meta), len: meta.len() })
 }
 
 /// What a conversation database says about the conversation itself.
@@ -622,5 +732,39 @@ mod tests {
 
         // A top-level conversation names itself as root.
         assert_eq!(meta_from_pb("sub-id", &Msg::default().bytes(6, b"sub-id").encode()).root, None);
+    }
+
+    #[test]
+    fn scan_conv_dir_folds_wal_and_dir_stamp_guards_racy_mtime() {
+        let root = std::env::temp_dir().join(format!("agy-convdb-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let conv_dir = root.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let id1 = "00000000-0000-4000-8000-0000000000a1";
+        let id2 = "00000000-0000-4000-8000-0000000000a2";
+        fs::write(conv_dir.join(format!("{id1}.db")), b"12345").unwrap();
+        fs::write(conv_dir.join(format!("{id2}.db")), b"123456").unwrap();
+        fs::write(conv_dir.join(format!("{id2}.db-wal")), b"wal-bytes").unwrap();
+        fs::write(conv_dir.join("not-a-uuid.db"), b"ignored").unwrap();
+
+        let mut stamp = DirStamp::capture(&conv_dir);
+        // Freshly modified directory is inside the settle margin, so `is_unchanged` stays false.
+        assert!(!stamp.is_unchanged(&conv_dir));
+        stamp.force_settled();
+        assert!(stamp.is_unchanged(&conv_dir));
+        stamp.force_stale();
+        assert!(!stamp.is_unchanged(&conv_dir));
+
+        let entries = scan_conv_dir(&conv_dir).unwrap();
+        assert_eq!(entries.len(), 2);
+        let by_id: HashMap<&str, &ConvDirEntry> = entries.iter().map(|e| (e.cid.as_str(), e)).collect();
+        assert!(!by_id[id1].has_wal);
+        assert_eq!(by_id[id1].sig, signature(&root, id1));
+        assert!(by_id[id2].has_wal);
+        assert_eq!(by_id[id2].sig, signature(&root, id2));
+        assert_eq!(by_id[id2].sig.unwrap().len, 6 + 9);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

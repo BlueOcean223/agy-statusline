@@ -10,7 +10,7 @@
 use crate::call::{CLI, Call, DESKTOP, DedupSet, ModelAgg, ModelId, Tokens};
 use crate::cli_usage::{CliBackfillMeta, CliSnapshot, read_cli_titles};
 use crate::config::{ReadFile, read_json_keep, write_atomic};
-use crate::convdb::{DbSig, is_uuid_db, read_calls, signature};
+use crate::convdb::{DbSig, DirStamp, is_uuid_db, read_calls, scan_conv_dir, signature_at};
 use crate::day::LocalDay;
 use crate::miss::{MissInfo, MissSummary, miss_scan};
 use crate::pricing::{DayCost, Pricer, day_sum};
@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 pub const HISTORY_KEEP_DAYS: usize = 400;
 const SAMPLES_KEEP_MS: i64 = 8 * 86_400_000;
@@ -594,28 +595,180 @@ fn desktop_cache() -> MutexGuard<'static, DesktopDbCache> {
     DESKTOP_DB_CACHE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Full reconciliation interval for the cached desktop `conversations/` directory listing.
+const DESKTOP_DIR_FULL_EVERY: Duration = Duration::from_secs(300);
+/// DBs modified within this window (or with an active `-wal`) are always re-stat'd even when
+/// `conversations/` directory mtime is unchanged.
+const DESKTOP_HOT_WINDOW_MS: i64 = 48 * 3_600_000;
+const DESKTOP_DIR_INDEX_MAX_DIRS: usize = 16;
+
 /// One `<app_data>/conversations/<uuid>.db`, listed once per request.
+#[derive(Clone)]
 struct DesktopDb {
     path: PathBuf,
     cid: String,
     sig: Option<DbSig>,
 }
 
-/// Lists desktop conversation DBs in `read_dir` order with their signatures, and forgets cached
-/// DBs from the same directory that no longer exist.
-fn list_desktop_dbs(app_data: &Path) -> Vec<DesktopDb> {
+struct DesktopDirState {
+    stamp: DirStamp,
+    full_at: Instant,
+    rev: u64,
+    dbs: Arc<Vec<DesktopDb>>,
+    /// Parallel to `dbs`: true when `<uuid>.db-wal` existed at last check.
+    has_wal: Vec<bool>,
+    #[cfg(test)]
+    dir_reads: usize,
+}
+
+static DESKTOP_DIR_INDEX: LazyLock<Mutex<HashMap<PathBuf, DesktopDirState>>> = LazyLock::new(Mutex::default);
+
+fn desktop_dir_index() -> MutexGuard<'static, HashMap<PathBuf, DesktopDirState>> {
+    DESKTOP_DIR_INDEX.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Lists desktop conversation DBs with their signatures, skipping `read_dir` and cold `stat()`s
+/// when `conversations/` mtime is unchanged and settled, and forgets cached DBs from the same
+/// directory that no longer exist.
+fn list_desktop_dbs(app_data: &Path) -> Arc<Vec<DesktopDb>> {
     let conv_dir = app_data.join("conversations");
-    let mut out = Vec::new();
-    if let Ok(rd) = fs::read_dir(&conv_dir) {
-        for entry in rd.flatten() {
-            let fname = entry.file_name().to_string_lossy().to_string();
-            let Some(cid) = is_uuid_db(&fname) else { continue };
-            out.push(DesktopDb { path: entry.path(), cid: cid.to_string(), sig: signature(app_data, cid) });
+    let hot_cut = crate::live::now_ms() - DESKTOP_HOT_WINDOW_MS;
+
+    let cached_check = desktop_dir_index()
+        .get(&conv_dir)
+        .filter(|s| s.full_at.elapsed() < DESKTOP_DIR_FULL_EVERY)
+        .map(|s| (s.stamp, s.rev));
+
+    if let Some((stamp, snap_rev)) = cached_check
+        && stamp.is_unchanged(&conv_dir)
+    {
+        let hot: Option<Vec<(usize, PathBuf)>> = desktop_dir_index().get(&conv_dir).and_then(|s| {
+            if s.rev != snap_rev {
+                return None;
+            }
+            Some(
+                s.dbs
+                    .iter()
+                    .zip(&s.has_wal)
+                    .enumerate()
+                    .filter(|(_, (db, wal))| **wal || db.sig.is_none_or(|sig| sig.mtime_ms >= hot_cut))
+                    .map(|(i, (db, _))| (i, db.path.clone()))
+                    .collect(),
+            )
+        });
+
+        if let Some(hot) = hot {
+            let refreshed: Vec<(usize, Option<(DbSig, bool)>)> =
+                hot.into_iter().map(|(i, path)| (i, signature_at(&path))).collect();
+
+            let mut removed_paths = Vec::new();
+            let result = {
+                let mut idx = desktop_dir_index();
+                if let Some(s) = idx.get_mut(&conv_dir)
+                    && s.rev == snap_rev
+                {
+                    let mut changed = false;
+                    let mut has_removals = false;
+                    for &(i, next) in &refreshed {
+                        match next {
+                            Some((sig, wal)) => {
+                                if s.dbs[i].sig != Some(sig) || s.has_wal[i] != wal {
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                changed = true;
+                                has_removals = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        let dbs_mut = Arc::make_mut(&mut s.dbs);
+                        if has_removals {
+                            let mut remove_idx = HashSet::new();
+                            for (i, next) in refreshed {
+                                match next {
+                                    Some((sig, wal)) => {
+                                        dbs_mut[i].sig = Some(sig);
+                                        s.has_wal[i] = wal;
+                                    }
+                                    None => {
+                                        removed_paths.push(dbs_mut[i].path.clone());
+                                        remove_idx.insert(i);
+                                    }
+                                }
+                            }
+                            let mut pos = 0usize;
+                            dbs_mut.retain(|_| {
+                                let keep = !remove_idx.contains(&pos);
+                                pos += 1;
+                                keep
+                            });
+                            let mut pos = 0usize;
+                            s.has_wal.retain(|_| {
+                                let keep = !remove_idx.contains(&pos);
+                                pos += 1;
+                                keep
+                            });
+                        } else {
+                            for (i, next) in refreshed {
+                                if let Some((sig, wal)) = next {
+                                    dbs_mut[i].sig = Some(sig);
+                                    s.has_wal[i] = wal;
+                                }
+                            }
+                        }
+                    }
+                    Some(Arc::clone(&s.dbs))
+                } else {
+                    idx.get(&conv_dir).map(|s| Arc::clone(&s.dbs))
+                }
+            };
+            if !removed_paths.is_empty() {
+                let gone: HashSet<&Path> = removed_paths.iter().map(PathBuf::as_path).collect();
+                desktop_cache().retain(|p| !gone.contains(p));
+            }
+            if let Some(dbs) = result {
+                return dbs;
+            }
         }
     }
-    let present: HashSet<&Path> = out.iter().map(|d| d.path.as_path()).collect();
+
+    let stamp = DirStamp::capture(&conv_dir);
+    let scanned = scan_conv_dir(&conv_dir).unwrap_or_default();
+    let mut dbs_vec = Vec::with_capacity(scanned.len());
+    let mut has_wal = Vec::with_capacity(scanned.len());
+    for ent in scanned {
+        dbs_vec.push(DesktopDb { path: ent.path, cid: ent.cid, sig: ent.sig });
+        has_wal.push(ent.has_wal);
+    }
+    let present: HashSet<&Path> = dbs_vec.iter().map(|d| d.path.as_path()).collect();
     desktop_cache().retain(|p| p.parent() != Some(conv_dir.as_path()) || present.contains(p));
-    out
+
+    let dbs = Arc::new(dbs_vec);
+    let mut idx = desktop_dir_index();
+    let next_rev = idx.get(&conv_dir).map_or(1, |s| s.rev.wrapping_add(1));
+    #[cfg(test)]
+    let prev_reads = idx.get(&conv_dir).map_or(0, |s| s.dir_reads);
+    if idx.len() >= DESKTOP_DIR_INDEX_MAX_DIRS
+        && !idx.contains_key(&conv_dir)
+        && let Some(oldest) = idx.iter().min_by_key(|(_, s)| s.full_at).map(|(k, _)| k.clone())
+    {
+        idx.remove(&oldest);
+    }
+    idx.insert(
+        conv_dir,
+        DesktopDirState {
+            stamp,
+            full_at: Instant::now(),
+            rev: next_rev,
+            dbs: Arc::clone(&dbs),
+            has_wal,
+            #[cfg(test)]
+            dir_reads: prev_reads + 1,
+        },
+    );
+    dbs
 }
 
 /// Returns the DB's calls from the process-wide cache, reading the DB only when its signature changed.
@@ -689,7 +842,7 @@ fn merge_live_first<'a>(
 #[derive(Default)]
 struct DayCallCache {
     days: HashMap<String, Vec<Call>>,
-    desktop_dbs: Option<Vec<DesktopDb>>,
+    desktop_dbs: Option<Arc<Vec<DesktopDb>>>,
 }
 
 impl DayCallCache {
@@ -1988,6 +2141,49 @@ mod tests {
         );
         assert!(usd > 0.0);
         assert!(!exact, "capExact must be false when start_day fell back to whole-day summary");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn desktop_dir_index_skips_readdir_when_settled_and_tracks_hot_changes() {
+        let root = std::env::temp_dir().join(format!("agy-desk-dir-idx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let conv_dir = root.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let cold = "00000000-0000-4000-8000-0000000000d1";
+        let hot = "00000000-0000-4000-8000-0000000000d2";
+        let cold_path = conv_dir.join(format!("{cold}.db"));
+        let hot_path = conv_dir.join(format!("{hot}.db"));
+        fs::write(&cold_path, b"cold-db").unwrap();
+        fs::write(&hot_path, b"hot-db").unwrap();
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(40 * 86_400);
+        fs::File::options().write(true).open(&cold_path).unwrap().set_modified(old_time).unwrap();
+
+        let dbs1 = list_desktop_dbs(&root);
+        assert_eq!(dbs1.len(), 2);
+        assert_eq!(desktop_dir_index()[&conv_dir].dir_reads, 1);
+
+        // Once settled, unchanged calls skip `read_dir` and share the cached `Arc<Vec<DesktopDb>>`.
+        desktop_dir_index().get_mut(&conv_dir).unwrap().stamp.force_settled();
+        let dbs2 = list_desktop_dbs(&root);
+        assert_eq!(desktop_dir_index()[&conv_dir].dir_reads, 1);
+        assert!(Arc::ptr_eq(&dbs1, &dbs2));
+
+        // In-place write to a hot DB updates its signature without `read_dir`.
+        fs::write(&hot_path, b"hot-db-extended").unwrap();
+        let dbs3 = list_desktop_dbs(&root);
+        assert_eq!(desktop_dir_index()[&conv_dir].dir_reads, 1);
+        let hot_sig = dbs3.iter().find(|d| d.cid == hot).unwrap().sig.unwrap();
+        assert_eq!(hot_sig.len, b"hot-db-extended".len() as u64);
+
+        // Deleting a hot DB drops it from the listing on the next call.
+        fs::remove_file(&hot_path).unwrap();
+        let dbs4 = list_desktop_dbs(&root);
+        assert_eq!(dbs4.len(), 1);
+        assert_eq!(dbs4[0].cid, cold);
+
+        desktop_dir_index().remove(&conv_dir);
         let _ = fs::remove_dir_all(&root);
     }
 }

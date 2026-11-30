@@ -7,7 +7,7 @@
 
 use crate::call::{CLI, Call, DedupSet, ModelAgg};
 use crate::config::{ReadFile, read_json_keep, write_atomic};
-use crate::convdb::{DbSig, db_path, is_uuid_db, signature};
+use crate::convdb::{DbSig, DirStamp, db_path, is_uuid_db, scan_conv_dir, signature, signature_at};
 use crate::day::LocalDay;
 use crate::usage::{DbCache, HISTORY_KEEP_DAYS, UsageHistory, conv_calls, read_usage_calls};
 use rusqlite::{Connection, OpenFlags};
@@ -15,14 +15,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 const CLI_BF_V: u32 = 3;
 const CLI_CALLS_KEEP_MS: i64 = 32 * 86_400_000;
+/// Periodic full `read_dir` reconciliation interval for `conversations/` even when dir mtime is unchanged.
+const CLI_FULL_RESCAN_EVERY: Duration = Duration::from_secs(600);
 /// Call records kept for CLI DBs older than `CLI_CALLS_KEEP_MS` that a day lookup had to open
 /// (e.g. past weekly cycles); least recently used DBs are evicted beyond this.
 const CLI_OLD_MAX_RECORDS: usize = 50_000;
+
+type CliAggMap = BTreeMap<String, (HashMap<String, ModelAgg>, usize)>;
+
+struct CachedCliAgg {
+    from_ms: i64,
+    today: LocalDay,
+    agg: CliAggMap,
+}
 
 /// One CLI DB's calls with each call's local day computed once at read time, so day lookups
 /// and aggregation never format a date per call.
@@ -180,9 +191,34 @@ pub struct CliScanner {
     index: Arc<CliIndex>,
     index_loaded: bool,
     index_writable: bool,
+    /// `conversations/` directory tracked by the incremental state below.
+    dir_path: Option<PathBuf>,
+    dir_stamp: DirStamp,
+    full_at: Option<Instant>,
+    full_day: Option<LocalDay>,
+    last_hot_cut: Option<i64>,
+    /// Filenames (`<uuid>.db`) re-stat'd even when `conversations/` dir mtime is unchanged:
+    /// recent DBs (`mtime >= hot_cut`), DBs with an active `-wal`, and DBs whose last read failed.
+    hot: HashSet<String>,
+    /// Cached daily aggregate for `(from_ms, today)`, reused when no DB changed.
+    last_agg: Option<CachedCliAgg>,
+    #[cfg(test)]
+    dir_reads: usize,
+    #[cfg(test)]
+    agg_rebuilds: usize,
 }
 
 impl CliScanner {
+    fn reset_dir_state(&mut self, conv_dir: PathBuf) {
+        self.dir_path = Some(conv_dir);
+        self.dir_stamp = DirStamp::default();
+        self.full_at = None;
+        self.full_day = None;
+        self.last_hot_cut = None;
+        self.hot.clear();
+        self.last_agg = None;
+    }
+
     fn ensure_index(&mut self, plugin_data: &Path) {
         if self.index_loaded {
             return;
@@ -224,95 +260,7 @@ impl CliScanner {
         }
     }
 
-    /// Scans `~/.gemini/antigravity-cli/conversations/*.db` incrementally WITHOUT holding `USAGE`.
-    /// Corrupt/locked DBs keep their last successful cached result (if any) and are retried
-    /// individually on subsequent ticks without blocking healthy DBs from updating usage totals.
-    pub fn scan_delta(
-        &mut self,
-        cli_dir: &Path,
-        plugin_data: &Path,
-        cli_bf: Option<&CliBackfillMeta>,
-        now_ms: i64,
-    ) -> Option<CliScanDelta> {
-        let conv_dir = cli_dir.join("conversations");
-        let Ok(rd) = fs::read_dir(&conv_dir) else {
-            return None;
-        };
-        self.ensure_index(plugin_data);
-
-        let mut names: Vec<String> = Vec::new();
-        for entry in rd.flatten() {
-            let fname = entry.file_name().to_string_lossy().to_string();
-            if is_uuid_db(&fname).is_some() {
-                names.push(fname);
-            }
-        }
-        let present: HashSet<&str> = names.iter().map(String::as_str).collect();
-        // Mutate the shared maps only when something changes, so snapshots keep sharing them.
-        if self.cache.keys().any(|k| !present.contains(k.as_str())) {
-            Arc::make_mut(&mut self.cache).retain(|k, _| present.contains(k.as_str()));
-        }
-        let mut index_dirty = false;
-        if self.index.files.keys().any(|k| !present.contains(k.as_str())) {
-            Arc::make_mut(&mut self.index).files.retain(|k, _| present.contains(k.as_str()));
-            index_dirty = true;
-        }
-        lock_old(&self.old).retain(|p| {
-            p.parent() != Some(conv_dir.as_path())
-                || p.file_name().and_then(|n| n.to_str()).is_some_and(|n| present.contains(n))
-        });
-
-        let full = cli_bf.is_none_or(|b| b.version < CLI_BF_V);
-        let today = LocalDay::of(now_ms);
-        let from_day = if full {
-            today.back(HISTORY_KEEP_DAYS - 1)
-        } else {
-            let last_at = cli_bf.map(|b| b.at_ms).filter(|&t| t > 0).unwrap_or(now_ms);
-            today.prev().min(LocalDay::of(last_at))
-        };
-        let from_ms = from_day.start_ms();
-        let keep_from = now_ms - CLI_CALLS_KEEP_MS;
-        let scan_cut = from_ms.min(keep_from);
-
-        let mut partial_errors = false;
-        for fname in &names {
-            let Some(cid) = is_uuid_db(fname) else { continue };
-            // A DB whose metadata cannot be read cannot be opened either.
-            let Some(sig) = signature(cli_dir, cid) else { continue };
-            let mt = sig.mtime_ms;
-            if mt <= 0 || mt < scan_cut {
-                continue;
-            }
-            if self.cache.get(fname).is_some_and(|e| e.sig == sig) {
-                continue;
-            }
-            // Full re-read on change: rows are updated in place after insertion (usage arrives when
-            // streaming ends, step timestamps can land after the generator row), so reading only
-            // new `idx` rows would need its own invalidation rules. A 9 MB DB reads in ~20 ms.
-            match read_usage_calls(&db_path(cli_dir, cid), cid, CLI) {
-                Ok(calls) => {
-                    let db = Arc::new(CliDbCalls::new(calls));
-                    Arc::make_mut(&mut self.index)
-                        .files
-                        .insert(fname.clone(), CliIndexEntry { m: mt, d: db.days.clone() });
-                    Arc::make_mut(&mut self.cache).insert(fname.clone(), CachedCliDb { sig, db });
-                    index_dirty = true;
-                }
-                Err(_) => {
-                    // Retain any previous successful cache for this DB; unreadable/new DBs stay
-                    // uncached so the next scan retries only them without blocking readable DBs.
-                    if mt >= from_ms {
-                        partial_errors = true;
-                    }
-                }
-            }
-        }
-
-        if index_dirty {
-            self.save_index(plugin_data);
-        }
-
-        // Aggregate all readable/cached DBs from `from_ms` through today.
+    fn aggregate_range(&self, from_ms: i64) -> CliAggMap {
         let mut raw_agg: BTreeMap<String, (HashMap<String, ModelAgg>, HashSet<String>)> = BTreeMap::new();
         let mut seen = DedupSet::default();
         for e in self.cache.values() {
@@ -339,7 +287,198 @@ impl CliScanner {
                 }
             }
         }
-        let agg = raw_agg.into_iter().map(|(d, (raw, convs))| (d, (raw, convs.len()))).collect();
+        raw_agg.into_iter().map(|(d, (raw, convs))| (d, (raw, convs.len()))).collect()
+    }
+
+    /// Scans `~/.gemini/antigravity-cli/conversations/*.db` incrementally WITHOUT holding `USAGE`.
+    /// Corrupt/locked DBs keep their last successful cached result (if any) and are retried
+    /// individually on subsequent ticks without blocking healthy DBs from updating usage totals.
+    /// When `conversations/` mtime is unchanged and settled, skips `read_dir` and checks only hot
+    /// DBs (recent, WAL-active, or retrying), running a full reconciliation sweep periodically.
+    pub fn scan_delta(
+        &mut self,
+        cli_dir: &Path,
+        plugin_data: &Path,
+        cli_bf: Option<&CliBackfillMeta>,
+        now_ms: i64,
+    ) -> Option<CliScanDelta> {
+        let conv_dir = cli_dir.join("conversations");
+        if self.dir_path.as_deref() != Some(conv_dir.as_path()) {
+            self.reset_dir_state(conv_dir.clone());
+        }
+
+        let full = cli_bf.is_none_or(|b| b.version < CLI_BF_V);
+        let today = LocalDay::of(now_ms);
+        let from_day = if full {
+            today.back(HISTORY_KEEP_DAYS - 1)
+        } else {
+            let last_at = cli_bf.map(|b| b.at_ms).filter(|&t| t > 0).unwrap_or(now_ms);
+            today.prev().min(LocalDay::of(last_at))
+        };
+        let from_ms = from_day.start_ms();
+        let hot_cut = if full { today.prev().start_ms() } else { from_ms };
+        let keep_from = now_ms - CLI_CALLS_KEEP_MS;
+        let scan_cut = from_ms.min(keep_from);
+
+        let need_read_dir = full
+            || self.full_at.is_none_or(|t| t.elapsed() >= CLI_FULL_RESCAN_EVERY)
+            || self.full_day != Some(today)
+            || self.last_hot_cut.is_none_or(|prev| hot_cut < prev)
+            || !self.dir_stamp.is_unchanged(&conv_dir);
+
+        let mut index_dirty = false;
+        let mut cache_changed = false;
+        let mut partial_errors = false;
+
+        if need_read_dir {
+            let stamp = DirStamp::capture(&conv_dir);
+            let entries = scan_conv_dir(&conv_dir)?;
+            #[cfg(test)]
+            {
+                self.dir_reads += 1;
+            }
+            self.ensure_index(plugin_data);
+            self.dir_stamp = stamp;
+            self.full_at = Some(Instant::now());
+            self.full_day = Some(today);
+            self.last_hot_cut = Some(hot_cut);
+
+            let present: HashSet<&str> = entries.iter().map(|e| e.fname.as_str()).collect();
+            // Mutate the shared maps only when something changes, so snapshots keep sharing them.
+            if self.cache.keys().any(|k| !present.contains(k.as_str())) {
+                Arc::make_mut(&mut self.cache).retain(|k, _| present.contains(k.as_str()));
+                cache_changed = true;
+            }
+            if self.index.files.keys().any(|k| !present.contains(k.as_str())) {
+                Arc::make_mut(&mut self.index).files.retain(|k, _| present.contains(k.as_str()));
+                index_dirty = true;
+            }
+            lock_old(&self.old).retain(|p| {
+                p.parent() != Some(conv_dir.as_path())
+                    || p.file_name().and_then(|n| n.to_str()).is_some_and(|n| present.contains(n))
+            });
+
+            self.hot.clear();
+            for ent in &entries {
+                // A DB whose metadata cannot be read cannot be opened either.
+                let Some(sig) = ent.sig else { continue };
+                let mt = sig.mtime_ms;
+                if ent.has_wal || mt >= hot_cut {
+                    self.hot.insert(ent.fname.clone());
+                }
+                if mt <= 0 || mt < scan_cut {
+                    continue;
+                }
+                if self.cache.get(&ent.fname).is_some_and(|e| e.sig == sig) {
+                    continue;
+                }
+                // Full re-read on change: rows are updated in place after insertion (usage arrives when
+                // streaming ends, step timestamps can land after the generator row), so reading only
+                // new `idx` rows would need its own invalidation rules. A 9 MB DB reads in ~20 ms.
+                match read_usage_calls(&ent.path, &ent.cid, CLI) {
+                    Ok(calls) => {
+                        let db = Arc::new(CliDbCalls::new(calls));
+                        Arc::make_mut(&mut self.index)
+                            .files
+                            .insert(ent.fname.clone(), CliIndexEntry { m: mt, d: db.days.clone() });
+                        Arc::make_mut(&mut self.cache).insert(ent.fname.clone(), CachedCliDb { sig, db });
+                        index_dirty = true;
+                        cache_changed = true;
+                    }
+                    Err(_) => {
+                        // Retain any previous successful cache for this DB; unreadable/new DBs stay
+                        // hot so the next scan retries only them without blocking readable DBs.
+                        self.hot.insert(ent.fname.clone());
+                        if mt >= from_ms {
+                            partial_errors = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            self.ensure_index(plugin_data);
+            self.last_hot_cut = Some(hot_cut);
+            let hot_list: Vec<String> = self.hot.iter().cloned().collect();
+            for fname in hot_list {
+                let Some(cid) = is_uuid_db(&fname) else {
+                    self.hot.remove(&fname);
+                    continue;
+                };
+                let path = conv_dir.join(&fname);
+                let Some((sig, has_wal)) = signature_at(&path) else {
+                    self.hot.remove(&fname);
+                    if self.cache.contains_key(&fname) {
+                        Arc::make_mut(&mut self.cache).remove(&fname);
+                        cache_changed = true;
+                    }
+                    if self.index.files.contains_key(&fname) {
+                        Arc::make_mut(&mut self.index).files.remove(&fname);
+                        index_dirty = true;
+                    }
+                    lock_old(&self.old).retain(|p| p != path.as_path());
+                    continue;
+                };
+                let mt = sig.mtime_ms;
+                let stay_hot = has_wal || mt >= hot_cut;
+                if mt <= 0 || mt < scan_cut {
+                    if !stay_hot {
+                        self.hot.remove(&fname);
+                    }
+                    continue;
+                }
+                if self.cache.get(&fname).is_some_and(|e| e.sig == sig) {
+                    if !stay_hot {
+                        self.hot.remove(&fname);
+                    }
+                    continue;
+                }
+                match read_usage_calls(&path, cid, CLI) {
+                    Ok(calls) => {
+                        let db = Arc::new(CliDbCalls::new(calls));
+                        Arc::make_mut(&mut self.index)
+                            .files
+                            .insert(fname.clone(), CliIndexEntry { m: mt, d: db.days.clone() });
+                        Arc::make_mut(&mut self.cache).insert(fname.clone(), CachedCliDb { sig, db });
+                        index_dirty = true;
+                        cache_changed = true;
+                        if !stay_hot {
+                            self.hot.remove(&fname);
+                        }
+                    }
+                    Err(_) => {
+                        if mt >= from_ms {
+                            partial_errors = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if index_dirty {
+            self.save_index(plugin_data);
+        }
+
+        // Reuse the cached daily aggregate when no DB changed and the window is identical.
+        let agg = if !cache_changed
+            && !partial_errors
+            && let Some(cached) = &self.last_agg
+            && cached.from_ms == from_ms
+            && cached.today == today
+        {
+            cached.agg.clone()
+        } else {
+            #[cfg(test)]
+            {
+                self.agg_rebuilds += 1;
+            }
+            let agg = self.aggregate_range(from_ms);
+            if partial_errors {
+                self.last_agg = None;
+            } else {
+                self.last_agg = Some(CachedCliAgg { from_ms, today, agg: agg.clone() });
+            }
+            agg
+        };
 
         // DBs not modified within `CLI_CALLS_KEEP_MS` leave memory once aggregated (the first full
         // scan reads up to 400 days); day lookups reopen them via `cli-index.json` when needed.
@@ -619,5 +758,84 @@ mod tests {
         assert_eq!(titles.get(id1).map(String::as_str), Some("build usage chart"));
         assert_eq!(titles.get(id2).map(String::as_str), Some("From JSON Only"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_scan_skips_readdir_and_agg_when_settled_and_tracks_hot_and_new_dbs() {
+        let root = std::env::temp_dir().join(format!("agy-cli-incr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cli_dir = root.join("cli");
+        let conv_dir = cli_dir.join("conversations");
+        let pd = root.join("pd");
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::create_dir_all(&pd).unwrap();
+
+        let now_ms = crate::live::now_ms();
+        let old_at = now_ms - 40 * 86_400_000;
+        let old_fname = "00000000-0000-4000-8000-000000000041.db";
+        let hot_fname = "00000000-0000-4000-8000-000000000042.db";
+        let new_fname = "00000000-0000-4000-8000-000000000043.db";
+
+        write_cli_db(&conv_dir.join(old_fname), old_at, "req-old");
+        write_cli_db(&conv_dir.join(hot_fname), now_ms, "req-hot-1");
+        let old_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_millis(old_at as u64);
+        fs::File::options().write(true).open(conv_dir.join(old_fname)).unwrap().set_modified(old_mtime).unwrap();
+
+        let mut scanner = CliScanner::default();
+        let d1 = scanner.scan_delta(&cli_dir, &pd, None, now_ms).unwrap();
+        assert_eq!(scanner.dir_reads, 1);
+        assert_eq!(scanner.agg_rebuilds, 1);
+        assert!(scanner.hot.contains(hot_fname));
+        assert!(!scanner.hot.contains(old_fname), "cold historical DBs must not stay in the hot set");
+
+        // Mark directory settled: subsequent ticks skip `read_dir` completely.
+        scanner.dir_stamp.force_settled();
+        let bf = CliBackfillMeta { version: CLI_BF_V, at_ms: now_ms };
+        let d2 = scanner.scan_delta(&cli_dir, &pd, Some(&bf), now_ms).unwrap();
+        assert_eq!(scanner.dir_reads, 1, "settled incremental scan must skip read_dir");
+        assert_eq!(scanner.agg_rebuilds, 2, "window narrowed from 400d to 2d, rebuilding once");
+        assert!(Arc::ptr_eq(&d1.snapshot.cache, &d2.snapshot.cache));
+
+        // Repeat with identical window and no DB changes: reuses cached aggregate too.
+        let d3 = scanner.scan_delta(&cli_dir, &pd, Some(&bf), now_ms).unwrap();
+        assert_eq!(scanner.dir_reads, 1);
+        assert_eq!(scanner.agg_rebuilds, 2, "unchanged tick must reuse cached aggregate");
+        assert!(Arc::ptr_eq(&d2.snapshot.cache, &d3.snapshot.cache));
+
+        // In-place update to the hot DB (adding a second call) is picked up without `read_dir`.
+        // Build the updated DB outside `conv_dir` and overwrite in-place so `conv_dir` mtime stays untouched.
+        let now_s = (now_ms / 1000) as u64;
+        let tmp_updated = root.join("updated.db");
+        write_db(
+            &tmp_updated,
+            &[Step { idx: 1, at_s: now_s, exec: "e1" }, Step { idx: 2, at_s: now_s, exec: "e2" }],
+            &[neon("req-hot-1", vec![1], "e1"), neon("req-hot-2", vec![2], "e2")],
+            None,
+        );
+        let hot_path = conv_dir.join(hot_fname);
+        fs::write(&hot_path, fs::read(&tmp_updated).unwrap()).unwrap();
+        let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::File::options().write(true).open(&hot_path).unwrap().set_modified(bumped).unwrap();
+        let d4 = scanner.scan_delta(&cli_dir, &pd, Some(&bf), now_ms).unwrap();
+        assert_eq!(scanner.dir_reads, 1, "hot DB update should be detected without read_dir");
+        assert_eq!(d4.agg[&LocalDay::of(now_ms).key()].0[&neon_key()].calls, 2);
+
+        // Creating a new DB triggers `read_dir` (dir mtime changed; mark stale to stay immune to 1s FS).
+        write_cli_db(&conv_dir.join(new_fname), now_ms, "req-new-3");
+        scanner.dir_stamp.force_stale();
+        let d5 = scanner.scan_delta(&cli_dir, &pd, Some(&bf), now_ms).unwrap();
+        assert_eq!(scanner.dir_reads, 2);
+        assert_eq!(d5.agg[&LocalDay::of(now_ms).key()].0[&neon_key()].calls, 3);
+        assert_eq!(d5.agg[&LocalDay::of(now_ms).key()].1, 2);
+        assert!(scanner.hot.contains(new_fname));
+
+        // Deleting a hot DB removes it from cache and totals even on the hot-only path.
+        scanner.dir_stamp.force_settled();
+        fs::remove_file(conv_dir.join(new_fname)).unwrap();
+        let d6 = scanner.scan_delta(&cli_dir, &pd, Some(&bf), now_ms).unwrap();
+        assert_eq!(d6.agg[&LocalDay::of(now_ms).key()].0[&neon_key()].calls, 2);
+        assert!(!scanner.cache.contains_key(new_fname));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
