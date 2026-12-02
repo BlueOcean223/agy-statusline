@@ -125,7 +125,9 @@ impl OnlineModelPrice {
     }
 }
 
-/// Overlays online `prices.json` onto configured `ModelRule`s, appending any brand-new online models.
+/// Overlays online `prices.json` onto configured `ModelRule`s, inserting any brand-new online
+/// models before broader fallback rules (such as `gemini`, `flash`, `opus`, or `sonnet`) that
+/// would otherwise swallow them.
 pub fn effective_model_rules(base: &[ModelRule], online: Option<&OnlinePrices>) -> Vec<ModelRule> {
     let Some(online) = online else { return base.to_vec() };
     if online.models.is_empty() {
@@ -150,11 +152,12 @@ pub fn effective_model_rules(base: &[ModelRule], online: Option<&OnlinePrices>) 
         .collect();
 
     // Extra models published in online prices.json that aren't in our built-in list yet.
-    let mut extras: Vec<(&String, &OnlineModelPrice)> =
-        online.models.iter().filter(|(k, _)| !known_keys.contains(k.as_str())).collect();
-    // Longer IDs first so e.g. `claude-opus-5-5` precedes `claude-opus-5`.
-    extras.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
-    for (id, op) in extras {
+    let mut extra_rules: Vec<ModelRule> = Vec::new();
+    for (id, op) in online.models.iter().filter(|(k, _)| !known_keys.contains(k.as_str())) {
+        // Respect an explicit user rule that already targets this exact model ID.
+        if out.iter().any(|r| r.pattern.eq_ignore_ascii_case(id)) {
+            continue;
+        }
         let tiers = op.to_tiers();
         if tiers.is_empty() {
             continue;
@@ -167,18 +170,39 @@ pub fn effective_model_rules(base: &[ModelRule], online: Option<&OnlinePrices>) 
             .unwrap_or(&title)
             .to_string();
         let last = tiers.last().unwrap();
-        out.push(ModelRule {
-            pattern: id.clone(),
-            display_name: title,
-            short_name: short,
-            context_limit: if id.contains("claude") { 200_000 } else { 1_000_000 },
+        let make = |pattern: String| ModelRule {
+            pattern,
+            display_name: title.clone(),
+            short_name: short.clone(),
+            context_limit: if id.to_ascii_lowercase().contains("claude") { 200_000 } else { 1_000_000 },
             input_per_m: last.input_per_m,
             cache_read_per_m: last.cache_read_per_m,
             cache_write_per_m: last.cache_write_per_m,
             output_per_m: last.output_per_m,
             online_key: id.clone(),
-            tiers,
+            tiers: tiers.clone(),
+        };
+        extra_rules.push(make(id.clone()));
+        let title_pat = title.trim().to_lowercase();
+        if !title_pat.is_empty() && title_pat != id.to_lowercase() {
+            extra_rules.push(make(title_pat));
+        }
+    }
+    // Longer patterns first so e.g. `claude-opus-5-5` precedes `claude-opus-5`.
+    extra_rules.sort_by(|a, b| b.pattern.len().cmp(&a.pattern.len()).then_with(|| a.pattern.cmp(&b.pattern)));
+    for rule in extra_rules {
+        let pat_low = rule.pattern.to_lowercase();
+        if out.iter().any(|r| r.pattern.to_lowercase() == pat_low) {
+            continue;
+        }
+        let pos = out.iter().position(|r| {
+            let rp = r.pattern.to_lowercase();
+            !rp.is_empty() && rp.len() < pat_low.len() && pat_low.contains(&rp)
         });
+        match pos {
+            Some(i) => out.insert(i, rule),
+            None => out.push(rule),
+        }
     }
     out
 }
@@ -841,21 +865,74 @@ mod tests {
     }
 
     #[test]
-    fn online_prices_overlay_and_append_new_models() {
+    fn online_prices_overlay_and_insert_new_models_before_fallbacks() {
         let json = r#"{
-            "updated": "2026-11-23",
+            "updated": "2026-12-01",
             "models": {
                 "gemini-4-neon": { "title": "Gemini 4 Neon", "t": [[null, {"in": 3.5, "cache": 0.175, "out": 17.5}]] },
-                "gemini-5-alpha": { "title": "Gemini 5 Alpha", "t": [[null, {"in": 6.0, "cache": 0.3, "out": 30.0}]] }
+                "gemini-5-alpha": { "title": "Gemini 5 Alpha", "t": [[null, {"in": 6.0, "cache": 0.3, "out": 30.0}]] },
+                "gemini-5-alpha-mini": { "title": "Gemini 5 Alpha Mini", "t": [[null, {"in": 1.0, "cache": 0.05, "out": 5.0}]] },
+                "gemini-5-flash": { "title": "Gemini 5 Flash", "t": [[null, {"in": 1.2, "cache": 0.12, "out": 6.0}]] },
+                "claude-opus-4-5": { "title": "Claude Opus 4.5", "t": [[null, {"in": 5.5, "cache": 0.55, "cw": 6.875, "out": 27.5}]] }
             }
         }"#;
         let online: OnlinePrices = serde_json::from_str(json).unwrap();
-        let eff = effective_model_rules(&default_model_rules(), Some(&online));
-        let neon = eff.iter().find(|r| r.pattern == "neon").unwrap();
-        assert_eq!(neon.rates_at(0, 0).input, 3.5);
-        let alpha = eff.iter().find(|r| r.pattern == "gemini-5-alpha").unwrap();
-        assert_eq!(alpha.short_name, "5 Alpha");
-        assert_eq!(alpha.rates_at(0, 0).output, 30.0);
+        let defaults = default_model_rules();
+        let pricer = crate::pricing::Pricer::new(&defaults, Some(&online), 0);
+
+        let neon = pricer.rates(&crate::call::ModelId::new("gemini-4-neon", ""), 0).unwrap();
+        assert_eq!(neon.1.input, 3.5);
+
+        // Online models must match before built-in family fallbacks (`gemini`, `flash`, `opus`).
+        let alpha = pricer.rates(&crate::call::ModelId::new("gemini-5-alpha", "Gemini 5 Alpha"), 0).unwrap();
+        assert_eq!(alpha.0.short_name, "5 Alpha");
+        assert_eq!(alpha.1.output, 30.0);
+
+        // Longer online model ID must precede its shorter prefix.
+        let mini = pricer.rates(&crate::call::ModelId::new("gemini-5-alpha-mini", "Gemini 5 Alpha Mini"), 0).unwrap();
+        assert_eq!(mini.0.short_name, "5 Alpha Mini");
+        assert_eq!(mini.1.output, 5.0);
+
+        // Must also precede `flash` fallback, not just `gemini`.
+        let flash5 = pricer.rates(&crate::call::ModelId::new("gemini-5-flash", "Gemini 5 Flash"), 0).unwrap();
+        assert_eq!(flash5.0.short_name, "5 Flash");
+        assert_eq!(flash5.1.output, 6.0);
+
+        // Matches by both raw ID and display title (when backend returns a placeholder raw ID).
+        let opus45_raw = pricer.rates(&crate::call::ModelId::new("claude-opus-4-5", ""), 0).unwrap();
+        assert_eq!(opus45_raw.0.short_name, "Opus 4.5");
+        assert_eq!(opus45_raw.1, crate::pricing::Rates::new(5.5, 0.55, 6.875, 27.5));
+        let opus45_disp =
+            pricer.rates(&crate::call::ModelId::new("MODEL_PLACEHOLDER_M1", "Claude Opus 4.5"), 0).unwrap();
+        assert_eq!(opus45_disp.0.short_name, "Opus 4.5");
+        assert_eq!(opus45_disp.1.output, 27.5);
+
+        // Existing built-in rules and family fallbacks still work as before.
+        let opus55 = pricer.rates(&crate::call::ModelId::new("claude-opus-5-5", "Claude Opus 5.5"), 0).unwrap();
+        assert_eq!(opus55.0.short_name, "Opus 5.5");
+        assert_eq!(opus55.1.output, 20.0);
+        let fallback_opus = pricer.rates(&crate::call::ModelId::new("claude-opus-4-8", "Claude Opus 4.8"), 0).unwrap();
+        assert_eq!(fallback_opus.0.short_name, "Opus");
+        assert_eq!(fallback_opus.1.output, 25.0);
+
+        // Explicit custom rule for the exact model ID is not shadowed by the online entry.
+        let mut custom_base = defaults;
+        custom_base.insert(
+            0,
+            ModelRule {
+                pattern: "gemini-5-alpha".into(),
+                display_name: "Custom Alpha".into(),
+                short_name: "Custom Alpha".into(),
+                input_per_m: 9.0,
+                output_per_m: 45.0,
+                ..Default::default()
+            },
+        );
+        let custom_pricer = crate::pricing::Pricer::new(&custom_base, Some(&online), 0);
+        let custom_alpha =
+            custom_pricer.rates(&crate::call::ModelId::new("gemini-5-alpha", "Gemini 5 Alpha"), 0).unwrap();
+        assert_eq!(custom_alpha.0.short_name, "Custom Alpha");
+        assert_eq!(custom_alpha.1.output, 45.0);
     }
 
     #[test]

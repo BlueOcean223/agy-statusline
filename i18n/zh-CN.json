@@ -3657,5 +3657,20 @@
   "Gauge": "仪表盘",
   "Eye": "眼睛",
   "Flask": "烧瓶",
-  "Radar": "雷达"
+  "Radar": "雷达",
+  "Not available on your plan": "当前套餐不可用",
+  "Upgrade for access": "升级以使用",
+  "Starter Quota": "入门额度",
+  "Antigravity Starter Quota": "Antigravity 入门额度",
+  "Higher limits on AI Pro": "AI Pro 提供更高额度",
+  "Start paid Pro for Argon & Neon": "开通付费 Pro 以使用 Argon 与 Neon",
+  "Higher limits on AI Ultra": "AI Ultra 提供更高额度",
+  "Upgrade to AI Ultra": "升级到 AI Ultra",
+  "Upgrade for highest rate limits": "升级以获得最高速率限制",
+  "% left": "% 剩余",
+  "Sign-in is currently unavailable.": "当前无法登录。",
+  "Plugins are disabled by your organization.": "你所在的组织已禁用插件。",
+  "The plugin marketplace is disabled by your organization.": "你所在的组织已禁用插件市场。",
+  "Plugins are unavailable until your organization's policy loads.": "在组织策略加载完成前，插件暂不可用。",
+  "Disabled by your organization": "已被你的组织禁用"
 }
