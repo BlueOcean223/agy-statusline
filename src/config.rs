@@ -272,6 +272,8 @@ pub struct Config {
     pub include_subagents: bool,
     /// In-page statusline above the chat input (drawn over CDP).
     pub bar_enabled: bool,
+    /// Dynamically update the sidecar tab title (Antigravity 2.38+ `window.sidecar.ui.setTabTitle`).
+    pub dynamic_tab_title: bool,
     pub bar_segments: BarSegments,
     pub bar_look: BarLook,
     /// Translate Antigravity's UI to Chinese (i18n/, from agy-zh-pack).
@@ -331,6 +333,7 @@ impl Default for Config {
             cache_ttl_sec: 300,
             include_subagents: true,
             bar_enabled: true,
+            dynamic_tab_title: true,
             bar_segments: BarSegments::default(),
             bar_look: BarLook::default(),
             ui_zh: false,
@@ -349,6 +352,7 @@ pub struct ConfigPatch {
     pub cache_ttl_sec: Option<u64>,
     pub include_subagents: Option<bool>,
     pub bar_enabled: Option<bool>,
+    pub dynamic_tab_title: Option<bool>,
     pub bar_segments: Option<BarSegments>,
     pub bar_look: Option<BarLook>,
     pub ui_zh: Option<bool>,
@@ -873,6 +877,9 @@ pub fn apply_config_patch(plugin_data: &Path, patch: ConfigPatch) -> Config {
     }
     if let Some(v) = patch.bar_enabled {
         cfg.bar_enabled = v;
+    }
+    if let Some(v) = patch.dynamic_tab_title {
+        cfg.dynamic_tab_title = v;
     }
     if let Some(v) = patch.bar_segments {
         cfg.bar_segments = v;

@@ -61,6 +61,9 @@
   let ckptLoading = false;
   let ckptReqSeq = 0;
 
+  // Last pushed dynamic sidecar tab title (Antigravity 2.38+ `window.sidecar.ui.setTabTitle`)
+  let lastTabTitle = undefined;
+
   // Live status & update center caches
   let liveStatus = null;
   let updateStatus = null;
@@ -90,6 +93,7 @@
     syncScheme();
     if (last) {
       renderStrip(last);
+      syncTabTitle(last);
       if (activeTab === 'theme') renderTheme(last, true);
     }
   });
@@ -343,6 +347,29 @@
       n.classList.toggle('bad', !!bad);
       n.classList.toggle('ok', !!ok);
     }
+  }
+
+  // ---------------------------------------------------------------- dynamic sidecar tab title (2.38+)
+  function syncTabTitle(p) {
+    const fn = window.sidecar?.ui?.setTabTitle;
+    if (typeof fn !== 'function') return;
+    const c = activeConfig(p);
+    let next = null;
+    if (p && c.dynamic_tab_title !== false) {
+      const v = barView(p);
+      const m = v.main || {};
+      if (m.calls > 0) {
+        const ctxPart = m.ctxMax > 0
+          ? `${Math.round(((m.ctxUsed || 0) / m.ctxMax) * 100)}%`
+          : m.ctxUsed > 0 ? fmtTok(m.ctxUsed) : '';
+        const costPart = fmtUsd(v.costConv);
+        const core = [ctxPart, costPart].filter(Boolean).join(' · ');
+        if (core) next = (m.running ? '● ' : '') + core;
+      }
+    }
+    if (next === lastTabTitle) return;
+    lastTabTitle = next;
+    try { fn(next); } catch (e) {}
   }
 
   // ---------------------------------------------------------------- sticky status strip preview
@@ -1531,6 +1558,7 @@
     const ctxVal = ctxSel ? Number(ctxSel.value) || 0 : (ctxActive ? Number(ctxActive.dataset.ctx) || 0 : 0);
     return {
       bar_enabled: $('cfg-bar-on').checked,
+      dynamic_tab_title: $('cfg-tab-title').checked,
       bar_segments: seg,
       ui_zh: $('cfg-zh').checked,
       relaunch_mode: rlActive ? rlActive.dataset.rl : 'never',
@@ -1604,6 +1632,17 @@
             return `<button type="button" class="t-chip ${on ? 'on' : ''}" data-seg="${k}" aria-pressed="${on}">${on ? CHECK_SVG : ''}<span>${label}</span></button>`;
           }).join('')}
         </div>
+        <div class="item">
+          <div class="item-info">
+            <div class="item-title">动态右侧标签标题 ${tipBtn('tabtitle')}</div>
+            <div class="item-sub">右侧面板标签实时显示上下文占比与花费（2.38+）</div>
+          </div>
+          <label class="m3-sw">
+            <input id="cfg-tab-title" type="checkbox" ${c.dynamic_tab_title !== false ? 'checked' : ''} />
+            <span></span>
+          </label>
+        </div>
+        ${openTip === 'tabtitle' ? '<div class="tip-drawer">使用 Antigravity 2.38+ 的 setTabTitle 接口，在右侧辅助面板标签页实时显示上下文占比与当前对话花费（如 37% · $1.73）；关闭则恢复默认 Statusline。</div>' : ''}
       </div>
 
       <!-- Section 2: Chinese UI & Debug Launch -->
@@ -2194,7 +2233,7 @@
       if (text === lastJson) return;
       lastJson = text;
       const p = JSON.parse(text);
-      if (!p.id) { renderEmpty(p.error || '还没有对话'); return; }
+      if (!p.id) { syncTabTitle(null); renderEmpty(p.error || '还没有对话'); return; }
       const prevHideAcct = last ? !!last.hideAccountInfo : null;
       last = p;
       const hideAcctChanged = prevHideAcct !== null && prevHideAcct !== !!p.hideAccountInfo;
@@ -2211,6 +2250,7 @@
       liveLabel.textContent = p.activity || (running ? '运行中' : '空闲');
 
       renderStrip(p);
+      syncTabTitle(p);
       renderPanels(p, false);
       if (hideAcctChanged) {
         if (activeTab === 'usage') {
