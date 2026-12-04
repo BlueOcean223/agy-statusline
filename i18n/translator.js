@@ -98,7 +98,7 @@ function agyI18n(DICT, RULES, OPTS) {
 
   // 改了本文件的逻辑就把版本号加 1：已打开的窗口会停掉旧翻译器、换成新的，不用刷新。
   // 版本号相同时只更新词典和规则。
-  const VERSION = 12;
+  const VERSION = 14;
   const existing = window.__agyI18n;
   // 选项（插件框架的排除 / 放行 / 专用规则）变了也要换成新的翻译器：旧的闭包里还是旧选项（v12）
   const OPTS_KEY = JSON.stringify(OPTS || null);
@@ -238,6 +238,26 @@ function agyI18n(DICT, RULES, OPTS) {
     }
   };
   const errorText = (src) => { const t = src.trim(); return /\s/.test(t) && ERROR_RE.test(t) ? t : null; };
+  // 同一英文在不同语境含义不同时，按祖先选择器覆盖词典（不走全局 memo，避免与全局词典互相污染）。
+  // 例：上下文窗口弹窗（context-usage-panel）里的 "Free" 是“可用”而非套餐里的“免费”，"of" 是“/”（75K / 512K tokens）。
+  const SCOPED = [
+    ['[data-testid="context-usage-panel"]', new Map([['Free', '可用'], ['of', '/']])],
+  ];
+  const scopedTranslate = (s, el) => {
+    if (!el || !s || dict.size === 0) return null;
+    const t = s.trim();
+    if (!t) return null;
+    for (const [sel, map] of SCOPED) {
+      const v = map.get(t);
+      if (v !== undefined && el.closest(sel)) {
+        const lead = s.slice(0, s.length - s.trimStart().length);
+        const trail = s.slice(s.trimEnd().length);
+        return lead + v + trail;
+      }
+    }
+    return null;
+  };
+
   let paused = false; // 临时切回英文（v12）
   const doText = (node, checked) => {
     if (paused) return;
@@ -245,7 +265,7 @@ function agyI18n(DICT, RULES, OPTS) {
     if (!checked && !o && isExcludedCached(node.parentElement)) return; // 没翻过的、在排除区域里的：不用翻译就能跳过
     const v = node.nodeValue;
     const src = o && v === o[1] ? o[0] : v; // 还是我们写的译文：按原文重翻
-    const r = translate(src);
+    const r = scopedTranslate(src, node.parentElement) ?? translate(src);
     if (r === null) {
       if (o && src === o[0] && v !== src) node.nodeValue = src; // 新词典里没有了：恢复原文
       if (o) { origText.delete(node); markOrig(node.parentElement, null, node); }
@@ -305,15 +325,22 @@ function agyI18n(DICT, RULES, OPTS) {
     }
   };
 
+  // 回调是在改动之后才执行的（微任务）。节点在回调执行前已经被移出页面时（状态栏、面板在同一轮里连续重画很常见），
+  // “在不在排除区域”靠祖先上的 data-agy-no-i18n 标记来判断，离开页面后祖先里没有标记了，会被当成普通界面文字：
+  // 面板里的文字因此容易被误记进“没翻译”（v13 修）。没连着页面的节点没人看得见，直接跳过；
+  // 以后它再被挂回页面，会有新的改动通知。isConnected 不是 false（包括测试里的假节点没有这个属性）才处理。
+  const gone = (n) => n.isConnected === false;
   const onMutations = (muts) => {
     if (paused) return;
     for (const m of muts) {
       if (m.type === 'characterData') {
+        if (gone(m.target)) continue;
         doText(m.target, false);
       } else if (m.type === 'childList') {
         // 先处理删掉的：设置原文提示的文字节点没了，提示就过时了（新加的节点是报错的话，下面会重新设置）
         for (const n of m.removedNodes) if (n.nodeType === 3) markOrig(m.target, null, n);
         for (const n of m.addedNodes) {
+          if (gone(n)) continue;
           if (n.nodeType === 3) doText(n, false);
           else if (n.nodeType === 1) {
             if (!isExcluded(n)) walk(n);
@@ -324,7 +351,7 @@ function agyI18n(DICT, RULES, OPTS) {
           }
         }
       } else if (m.type === 'attributes') {
-        if (!isAttrExcluded(m.target)) doAttr(m.target, m.attributeName);
+        if (!gone(m.target) && !isAttrExcluded(m.target)) doAttr(m.target, m.attributeName);
       }
     }
   };

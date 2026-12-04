@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 
 const BAR_JS: &str = include_str!("../web/bar.js");
-// Chinese UI from agy-zh-pack (MIT, see i18n/LICENSE): translator v12 with sentence fallback,
-// temporary English toggle (Ctrl+Alt+E / Ctrl+Option+E), and per-frame options.
+// Chinese UI from agy-zh-pack (MIT, see i18n/LICENSE): translator v14 with detached-node guard,
+// scoped context overrides, sentence fallback, temporary English toggle, and per-frame options.
 const I18N_TRANSLATOR: &str = include_str!("../i18n/translator.js");
 const I18N_DICT: &str = include_str!("../i18n/zh-CN.json");
 const I18N_RULES: &str = include_str!("../i18n/zh-CN.rules.json");
