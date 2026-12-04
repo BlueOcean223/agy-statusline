@@ -551,6 +551,100 @@ a:hover { text-decoration: underline; }
 }
 .split-bar span { height: 100%; border-radius: 99px; min-width: 3px; }
 
+/* Context Window Token Breakdown */
+.ctx-bd-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 14px;
+}
+.ctx-bd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--text-xs);
+  padding: 2px 5px;
+  margin: 0 -5px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  width: calc(100% + 10px);
+}
+.ctx-bd-row.clickable { cursor: pointer; }
+.ctx-bd-row.clickable:hover,
+.ctx-bd-row.open { background: var(--q-s2); }
+.ctx-bd-k {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+.ctx-bd-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--bc, var(--fg-faint));
+}
+.ctx-bd-dot.free {
+  background: transparent;
+  border: 1.5px solid var(--fg-faint);
+}
+.ctx-bd-chev {
+  font-size: 9px;
+  color: var(--fg-faint);
+  margin-left: -2px;
+}
+.ctx-bd-v {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.ctx-bd-pct {
+  color: var(--fg-faint);
+  font-size: var(--text-2xs);
+  margin-left: 4px;
+}
+.ctx-bd-items {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--q-s2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ctx-bd-items-head {
+  font-size: var(--text-2xs);
+  color: var(--fg-muted);
+  font-weight: 600;
+  margin-bottom: 1px;
+}
+.ctx-bd-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--text-2xs);
+  font-family: var(--mono);
+}
+.ctx-bd-item-name {
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ctx-bd-item-tok {
+  color: var(--fg-muted);
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
 .kv-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

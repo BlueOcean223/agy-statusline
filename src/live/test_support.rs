@@ -92,6 +92,7 @@ fn live_call(conv: &str, a: &At) -> LiveCall {
             stream_ms: a.timing.map(|t| t.1),
             ctx_used: a.ctx.0,
             ctx_max: a.ctx.1,
+            ctx_breakdown: None,
             checkpoint: a.checkpoint,
             response_id: Some(format!("resp-{conv}-{}", a.step)),
             execution_id: None,

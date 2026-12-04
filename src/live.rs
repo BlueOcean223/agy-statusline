@@ -13,7 +13,7 @@
 //! Hooks only tell the engine *when* to look (UDP datagram, see `hook.rs`), so a turn's numbers
 //! show up right after the call ends instead of on the next poll.
 
-use crate::call::{Call, DedupSet, ModelAgg, ModelId, Tokens};
+use crate::call::{Call, CtxBreakdown, CtxItem, DedupSet, ModelAgg, ModelId, Tokens};
 use crate::cli_usage::{CliScanner, CliSnapshot, apply_cli_delta};
 use crate::config::{
     Config, OnlinePrices, find_app_data_dir, find_cli_data_dir, find_plugin_data_dir, load_config, write_atomic,
@@ -141,6 +141,33 @@ impl From<Call> for LiveCall {
     }
 }
 
+fn parse_token_breakdown_json(tb: &Value) -> Option<CtxBreakdown> {
+    let groups = tb["groups"].as_array()?;
+    let total = num(&tb["totalTokens"]);
+    let raw = groups.iter().map(|g| {
+        let kind = CtxBreakdown::kind_from_json(g["type"].as_str().unwrap_or(""));
+        let tokens = num(&g["numTokens"]);
+        let children = if kind == "chat" {
+            Vec::new()
+        } else {
+            g["children"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| {
+                            let name = c["name"].as_str()?.trim();
+                            let tokens = num(&c["numTokens"]);
+                            (!name.is_empty() && tokens > 0).then(|| CtxItem { name: name.to_string(), tokens })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        (kind, tokens, children)
+    });
+    CtxBreakdown::from_raw_groups(total, raw)
+}
+
 impl LiveCall {
     fn from_json(g: &Value, conv_id: &str, seen_at: i64, live_seen: bool) -> Self {
         let cm = &g["chatModel"];
@@ -163,6 +190,7 @@ impl LiveCall {
             },
             ctx_used: num(&ctx["estimatedTokensUsed"]),
             ctx_max: num(&ctx["maxContextTokens"]),
+            ctx_breakdown: parse_token_breakdown_json(&ctx["tokenBreakdown"]),
             checkpoint: cm["chatStartMetadata"]["checkpointIndex"].as_i64().unwrap_or(-1),
             ttft_ms: dur_ms(&cm["timeToFirstToken"]),
             stream_ms: dur_ms(&cm["streamingDuration"]),
@@ -1699,6 +1727,52 @@ mod tests {
         let cost = pricer.call_cost(&c2);
         // 500 tokens * $5.0/M = $0.0025
         assert!((cost.cw - 0.0025).abs() < 1e-9);
+    }
+
+    #[test]
+    fn from_json_parses_context_token_breakdown() {
+        let rec = json!({
+            "chatModel": {
+                "modelDisplayName": "Gemini 4 Neon",
+                "usage": { "inputTokens": "100", "outputTokens": "50" },
+                "chatStartMetadata": {
+                    "contextWindowMetadata": {
+                        "estimatedTokensUsed": 243029,
+                        "maxContextTokens": 512000,
+                        "tokenBreakdown": {
+                            "totalTokens": 243029,
+                            "groups": [
+                                {
+                                    "type": "TOKEN_TYPE_SYSTEM_PROMPT",
+                                    "numTokens": 3324,
+                                    "children": [
+                                        { "name": "identity", "numTokens": 99 },
+                                        { "name": "artifacts", "numTokens": 1269 }
+                                    ]
+                                },
+                                {
+                                    "type": "TOKEN_TYPE_TOOLS",
+                                    "numTokens": 9544,
+                                    "children": [{ "name": "run_command", "numTokens": 691 }]
+                                },
+                                {
+                                    "type": "TOKEN_TYPE_CHAT_MESSAGES",
+                                    "numTokens": 223630,
+                                    "children": [{ "name": "0: USER_INPUT", "numTokens": 224 }]
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let c = LiveCall::from_json(&rec, "c", 1_000, true);
+        let bd = c.ctx_breakdown.as_ref().expect("tokenBreakdown should parse");
+        assert_eq!(bd.total, 243029);
+        let kinds: Vec<&str> = bd.groups.iter().map(|g| g.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["tools", "system", "chat"]);
+        assert_eq!(bd.groups[1].items[0], CtxItem { name: "artifacts".into(), tokens: 1269 });
+        assert!(bd.groups[2].items.is_empty());
     }
 
     #[test]

@@ -331,6 +331,20 @@
     return b;
   };
 
+  const CTX_KIND = {
+    system: '系统提示词',
+    tools: '内置工具',
+    mcp: 'MCP 工具',
+    rules: '规则',
+    skills: '技能',
+    subagents: '子代理',
+    plugins: '插件',
+    workflows: '工作流',
+    flows: '流程',
+    chat: '对话历史',
+    other: '其他',
+  };
+
   const ctxSeg = (a, look) => {
     if (a.ctxUsed == null) return null;
     const f = a.ctxMax ? a.ctxUsed / a.ctxMax : 0;
@@ -340,9 +354,31 @@
     if (a.compactions) parts.push(compBadge(a.compactions, look));
     const barChars = a.ctxMax ? Math.round(Math.min(1, f) * 24) : 0;
     const barLine = a.ctxMax ? '\n' + '█'.repeat(barChars) + '░'.repeat(24 - barChars) : '';
+    let bdBlock = '';
+    if (Array.isArray(a.ctxBreakdown) && a.ctxBreakdown.length) {
+      const denom = a.ctxMax || a.ctxUsed || a.ctxBreakdown.reduce((s, g) => s + (g.tokens || 0), 0);
+      const share = (n) => denom > 0 ? '（' + Math.round((n / denom) * 100) + '%）' : '';
+      const chatGrp = a.ctxBreakdown.find((g) => g.kind === 'chat');
+      const instGrps = a.ctxBreakdown.filter((g) => g.kind !== 'chat' && g.tokens > 0);
+      const instTok = instGrps.reduce((s, g) => s + g.tokens, 0);
+      const lines = ['\n上下文构成：'];
+      if (instTok > 0) {
+        lines.push('  指令与工具：' + fmtTok(instTok) + share(instTok));
+        lines.push('    ' + instGrps.map((g) => (CTX_KIND[g.kind] || g.kind) + ' ' + fmtTok(g.tokens)).join(' · '));
+      }
+      if (chatGrp && chatGrp.tokens > 0) {
+        lines.push('  对话历史：' + fmtTok(chatGrp.tokens) + share(chatGrp.tokens));
+      }
+      if (a.ctxMax > 0) {
+        const freeTok = Math.max(0, a.ctxMax - a.ctxUsed);
+        lines.push('  可用：' + fmtTok(freeTok) + share(freeTok));
+      }
+      bdBlock = '\n' + lines.join('\n');
+    }
     const tipText = '上下文窗口：' + Number(a.ctxUsed).toLocaleString() +
       (a.ctxMax ? ' / ' + Number(a.ctxMax).toLocaleString() + ' token（' + pct(f) + '）' : ' token') +
       barLine +
+      bdBlock +
       (a.compactions ? '\n已自动压缩上下文 ' + a.compactions + ' 次（可在右侧 Statusline 面板查看压缩摘要）' : '\n尚未发生上下文压缩');
     return seg(key, ctxIcon(f, look), parts, tipText);
   };

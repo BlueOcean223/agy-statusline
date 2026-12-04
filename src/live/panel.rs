@@ -2,7 +2,7 @@
 
 use super::view::{BarPayload, Priced, ViewReq};
 use super::{Clock, Engine};
-use crate::call::Tokens;
+use crate::call::{CtxBreakdown, Tokens};
 use crate::config::{Config, OnlinePrices};
 use crate::miss::{MissInfo, MissSummary};
 use crate::pricing::Cost;
@@ -190,7 +190,13 @@ impl Engine {
             account: self.account.clone(),
             recent,
             bar,
-            ctx: PanelCtx { left: ctx_left, delta: last_delta, turns_left, series: ctx_series },
+            ctx: PanelCtx {
+                left: ctx_left,
+                delta: last_delta,
+                turns_left,
+                series: ctx_series,
+                breakdown: last.and_then(|c| c.ctx_breakdown.clone()),
+            },
             cache: PanelCache {
                 session_hit,
                 misses: miss_summary.count,
@@ -288,6 +294,8 @@ pub struct PanelCtx {
     /// Calls left at the recent growth rate.
     pub turns_left: Option<i64>,
     pub series: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub breakdown: Option<CtxBreakdown>,
 }
 
 #[derive(Clone, Debug, Serialize)]

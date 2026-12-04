@@ -61,6 +61,10 @@
   let ckptLoading = false;
   let ckptReqSeq = 0;
 
+  // Context breakdown expanded category (persists across 1.5s polls for the active conversation)
+  let ctxBdConvId = null;
+  let ctxBdOpenKind = null;
+
   // Last pushed dynamic sidecar tab title (Antigravity 2.38+ `window.sidecar.ui.setTabTitle`)
   let lastTabTitle = undefined;
 
@@ -93,7 +97,6 @@
     syncScheme();
     if (last) {
       renderStrip(last);
-      syncTabTitle(last);
       if (activeTab === 'theme') renderTheme(last, true);
     }
   });
@@ -322,6 +325,7 @@
     draft = { ...(draft || {}), ...patch };
     if (last) {
       renderStrip(last);
+      syncTabTitle(last);
       if (activeTab === 'theme') renderTheme(last, true);
     }
     setSaveState('保存中…');
@@ -446,8 +450,26 @@
   // (`as_shown` in src/live/panel.rs): change both together.
   const barView = (p) => p.bar?.views?.[p.id] || { main: {}, quota: [] };
 
+  const CTX_BD_META = {
+    tools: ['内置工具', 'var(--k-model)'],
+    mcp: ['MCP 工具', 'var(--k-quota)'],
+    system: ['系统提示词', 'var(--k-cache)'],
+    rules: ['规则', 'var(--k-cost)'],
+    skills: ['技能', 'var(--k-git)'],
+    subagents: ['子代理', 'var(--k-agent)'],
+    plugins: ['插件', 'var(--k-timing)'],
+    workflows: ['工作流', 'var(--k-tokens)'],
+    flows: ['流程', 'var(--k-tokens)'],
+    chat: ['对话历史', 'var(--k-context)'],
+    other: ['其他', 'var(--fg-muted)'],
+  };
+
   // ---------------------------------------------------------------- Overview tab
   function renderOverview(p) {
+    if (ctxBdConvId !== p.id) {
+      ctxBdConvId = p.id;
+      ctxBdOpenKind = null;
+    }
     const { ctx, cache, tokens: t, speed } = p;
     const v = barView(p);
     const m = v.main;
@@ -595,6 +617,75 @@
       : `<span>冷 · ${Math.round((cache.ttlSec || 300) / 60)}m TTL</span>`;
     const ctxLeftInfo = ctx.turnsLeft ? `剩 ${fmtTok(ctx.left)} · ~${ctx.turnsLeft} 轮` : `剩 ${fmtTok(ctx.left)}`;
 
+    // Context window token breakdown card (Antigravity `tokenBreakdown`)
+    let ctxBdHtml = '';
+    const bd = ctx.breakdown;
+    if (bd && Array.isArray(bd.groups) && bd.groups.length) {
+      const denom = Math.max(1, ctxMax || ctxUsed || bd.total || 0);
+      const chatGrp = bd.groups.find((g) => g.kind === 'chat');
+      const chatTok = chatGrp ? chatGrp.tokens : 0;
+      const instTok = bd.groups.filter((g) => g.kind !== 'chat').reduce((s, g) => s + (g.tokens || 0), 0);
+      const freeTok = ctxMax > 0 ? Math.max(0, ctxMax - ctxUsed) : 0;
+      const fmtShare = (n) => `${Math.round((n / denom) * 100)}%`;
+      const metaParts = [];
+      if (instTok > 0) metaParts.push(`指令与工具 ${fmtTok(instTok)}`);
+      if (chatTok > 0) metaParts.push(`对话 ${fmtTok(chatTok)}`);
+      if (ctxMax > 0) metaParts.push(`可用 ${fmtTok(freeTok)}`);
+
+      const bdBarSpans = bd.groups.map((g) => {
+        const [label, col] = CTX_BD_META[g.kind] || [g.kind, 'var(--fg-muted)'];
+        const w = Math.max(0, (g.tokens / denom) * 100);
+        return `<span style="width:${w.toFixed(2)}%;background:${col}" title="${esc(label)} ${fmtTok(g.tokens)} (${fmtShare(g.tokens)})"></span>`;
+      }).join('');
+
+      const bdRows = bd.groups.map((g) => {
+        const [label, col] = CTX_BD_META[g.kind] || [g.kind, 'var(--fg-muted)'];
+        const hasItems = Array.isArray(g.items) && g.items.length > 0;
+        const isOpen = hasItems && ctxBdOpenKind === g.kind;
+        const tip = hasItems
+          ? `${label}（点击${isOpen ? '收起' : '展开'}明细）：\n` + g.items.slice(0, 6).map((it) => `${it.name}: ${fmtTok(it.tokens)}`).join('\n')
+          : `${label}：${Number(g.tokens).toLocaleString()} tokens（占窗口 ${fmtShare(g.tokens)}）`;
+        const inner = `
+          <span class="ctx-bd-k">
+            <i class="ctx-bd-dot" style="--bc:${col}"></i>
+            <span>${esc(label)}</span>
+            ${hasItems ? `<span class="ctx-bd-chev">${isOpen ? '▾' : '▸'}</span>` : ''}
+          </span>
+          <span class="ctx-bd-v">${fmtTok(g.tokens)}<span class="ctx-bd-pct">${fmtShare(g.tokens)}</span></span>`;
+        return hasItems
+          ? `<button type="button" class="ctx-bd-row clickable${isOpen ? ' open' : ''}" data-ctx-kind="${esc(g.kind)}" title="${esc(tip)}">${inner}</button>`
+          : `<div class="ctx-bd-row" title="${esc(tip)}">${inner}</div>`;
+      }).join('') + (ctxMax > 0
+        ? `<div class="ctx-bd-row" title="可用上下文空间：${Number(freeTok).toLocaleString()} tokens（${fmtShare(freeTok)}）">
+            <span class="ctx-bd-k"><i class="ctx-bd-dot free"></i><span>可用</span></span>
+            <span class="ctx-bd-v" style="color:var(--fg-muted)">${fmtTok(freeTok)}<span class="ctx-bd-pct">${fmtShare(freeTok)}</span></span>
+          </div>`
+        : '');
+
+      const openGrp = ctxBdOpenKind ? bd.groups.find((g) => g.kind === ctxBdOpenKind && g.items?.length) : null;
+      const openItemsHtml = openGrp
+        ? `<div class="ctx-bd-items">
+            <div class="ctx-bd-items-head">${esc((CTX_BD_META[openGrp.kind] || [openGrp.kind])[0])}明细（Top ${openGrp.items.length}）</div>
+            ${openGrp.items.map((it) => `
+              <div class="ctx-bd-item">
+                <span class="ctx-bd-item-name" title="${esc(it.name)}">${esc(it.name)}</span>
+                <span class="ctx-bd-item-tok">${fmtTok(it.tokens)}</span>
+              </div>`).join('')}
+          </div>`
+        : '';
+
+      ctxBdHtml = `
+        <div class="sec-title">
+          <span>上下文构成</span>
+          <span class="sec-meta">${esc(metaParts.join(' · '))}</span>
+        </div>
+        <div class="surface surface-pad">
+          <div class="split-bar" style="margin-top:2px">${bdBarSpans}</div>
+          <div class="ctx-bd-grid">${bdRows}</div>
+          ${openItemsHtml}
+        </div>`;
+    }
+
     panelOverview.innerHTML = `
       ${subBackBar}
       <!-- Dual Ring Hero Cards -->
@@ -631,6 +722,7 @@
       </div>
 
       ${ckptBoxHtml}
+      ${ctxBdHtml}
 
       <!-- Tokens & Cost Card -->
       <div class="sec-title">
@@ -692,6 +784,13 @@
 
     $('btn-view-ckpt')?.addEventListener('click', () => toggleCheckpointViewer(p.id));
     $('btn-close-ckpt')?.addEventListener('click', () => toggleCheckpointViewer(p.id));
+    panelOverview.querySelectorAll('[data-ctx-kind]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const k = btn.dataset.ctxKind;
+        ctxBdOpenKind = ctxBdOpenKind === k ? null : k;
+        if (last) renderOverview(last);
+      });
+    });
     $('btn-ov-go-usage')?.addEventListener('click', () => switchTab('usage'));
     $('btn-back-parent')?.addEventListener('click', () => {
       const root = $('btn-back-parent')?.dataset.root;

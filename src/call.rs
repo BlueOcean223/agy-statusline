@@ -14,6 +14,128 @@ pub const CLI: &str = "cli";
 
 /// Longest model name kept, so a malformed record can't bloat persisted history.
 const MODEL_NAME_MAX_CHARS: usize = 64;
+/// Maximum top child items kept per non-chat token-breakdown category.
+const CTX_ITEMS_LIMIT: usize = 8;
+
+/// One child entry inside a context-window token breakdown group (e.g. a tool, MCP server, rule, or skill).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CtxItem {
+    pub name: String,
+    pub tokens: u64,
+}
+
+/// One merged top-level category inside a context-window token breakdown.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CtxGroup {
+    pub kind: String,
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<CtxItem>,
+}
+
+/// Compact breakdown group for the in-page statusline tooltip (no child items).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CtxBarGroup {
+    pub kind: String,
+    pub tokens: u64,
+}
+
+/// Token breakdown reported by `contextWindowMetadata.tokenBreakdown` on the latest model call.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CtxBreakdown {
+    pub total: u64,
+    pub groups: Vec<CtxGroup>,
+}
+
+impl CtxBreakdown {
+    /// Normalizes a `TokenType` JSON enum string (e.g. `TOKEN_TYPE_MCP_TOOLS`) into a compact key.
+    pub fn kind_from_json(s: &str) -> &'static str {
+        match s.trim_start_matches("TOKEN_TYPE_") {
+            "SYSTEM_PROMPT" => "system",
+            "TOOLS" => "tools",
+            "RULES" => "rules",
+            "MCP_TOOLS" => "mcp",
+            "SKILLS" => "skills",
+            "SUBAGENTS" => "subagents",
+            "CHAT_MESSAGES" => "chat",
+            "WORKFLOWS" => "workflows",
+            "PLUGINS" => "plugins",
+            "FLOWS" => "flows",
+            _ => "other",
+        }
+    }
+
+    /// Normalizes a `TokenType` protobuf enum value into a compact key.
+    pub fn kind_from_pb(code: u64) -> &'static str {
+        match code {
+            1 => "system",
+            2 => "tools",
+            3 => "rules",
+            4 => "mcp",
+            5 => "skills",
+            6 => "subagents",
+            7 => "chat",
+            8 => "workflows",
+            9 => "plugins",
+            10 => "flows",
+            _ => "other",
+        }
+    }
+
+    /// Builds a normalized breakdown by merging duplicate categories, keeping top items for
+    /// non-chat categories, and ordering static/instruction groups before `chat`.
+    pub fn from_raw_groups(
+        total: u64,
+        raw: impl IntoIterator<Item = (&'static str, u64, Vec<CtxItem>)>,
+    ) -> Option<Self> {
+        let mut by_kind: HashMap<&'static str, (u64, HashMap<String, u64>)> = HashMap::new();
+        for (kind, tokens, children) in raw {
+            if tokens == 0 {
+                continue;
+            }
+            let entry = by_kind.entry(kind).or_default();
+            entry.0 = entry.0.saturating_add(tokens);
+            if kind != "chat" {
+                for child in children {
+                    let name: String = child.name.trim().chars().take(MODEL_NAME_MAX_CHARS).collect();
+                    if name.is_empty() || child.tokens == 0 {
+                        continue;
+                    }
+                    *entry.1.entry(name).or_insert(0) += child.tokens;
+                }
+            }
+        }
+        if by_kind.is_empty() {
+            return None;
+        }
+        let mut groups: Vec<CtxGroup> = by_kind
+            .into_iter()
+            .map(|(kind, (tokens, item_map))| {
+                let mut items: Vec<CtxItem> =
+                    item_map.into_iter().map(|(name, tokens)| CtxItem { name, tokens }).collect();
+                items.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.name.cmp(&b.name)));
+                items.truncate(CTX_ITEMS_LIMIT);
+                CtxGroup { kind: kind.to_string(), tokens, items }
+            })
+            .collect();
+        // Order static/instruction groups (largest first) ahead of `chat`, mirroring the prompt layout.
+        groups.sort_by(|a, b| {
+            let a_chat = a.kind == "chat";
+            let b_chat = b.kind == "chat";
+            a_chat.cmp(&b_chat).then_with(|| b.tokens.cmp(&a.tokens)).then_with(|| a.kind.cmp(&b.kind))
+        });
+        let sum: u64 = groups.iter().map(|g| g.tokens).sum();
+        Some(Self { total: total.max(sum), groups })
+    }
+
+    pub fn bar_groups(&self) -> Vec<CtxBarGroup> {
+        self.groups.iter().map(|g| CtxBarGroup { kind: g.kind.clone(), tokens: g.tokens }).collect()
+    }
+}
 
 /// Backend model name (`raw`, e.g. `gemini-4-neon`) plus the name shown to the user.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -164,6 +286,8 @@ pub struct Call {
     pub stream_ms: Option<f64>,
     pub ctx_used: u64,
     pub ctx_max: u64,
+    /// Per-category context window token breakdown (populated on the latest call by Antigravity).
+    pub ctx_breakdown: Option<CtxBreakdown>,
     pub checkpoint: i64,
     /// The provider's response ID; the same value in the language_server and in the database.
     pub response_id: Option<String>,
@@ -348,5 +472,35 @@ mod tests {
         let mut seen = DedupSet::default();
         assert!(seen.insert(&mk("btw", None, "exec-2", 5, 9_000)));
         assert!(!seen.insert(&mk("parent", Some("r3"), "exec-2", 5, 1_000)), "reverse order also deduplicates");
+    }
+
+    #[test]
+    fn ctx_breakdown_merges_categories_sorts_items_and_places_chat_last() {
+        let bd = CtxBreakdown::from_raw_groups(
+            20_000,
+            [
+                ("chat", 15_000, vec![CtxItem { name: "0: USER_INPUT".into(), tokens: 100 }]),
+                (
+                    "rules",
+                    1_000,
+                    vec![CtxItem { name: "a.md".into(), tokens: 600 }, CtxItem { name: "b.md".into(), tokens: 400 }],
+                ),
+                (
+                    "rules",
+                    500,
+                    vec![CtxItem { name: "a.md".into(), tokens: 200 }, CtxItem { name: "c.md".into(), tokens: 300 }],
+                ),
+                ("tools", 3_500, vec![CtxItem { name: "run_command".into(), tokens: 2_000 }]),
+                ("mcp", 0, vec![]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(bd.total, 20_000);
+        let kinds: Vec<&str> = bd.groups.iter().map(|g| g.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["tools", "rules", "chat"]);
+        assert_eq!(bd.groups[1].tokens, 1_500);
+        assert_eq!(bd.groups[1].items[0], CtxItem { name: "a.md".into(), tokens: 800 });
+        assert!(bd.groups[2].items.is_empty(), "chat step items should not be retained");
+        assert_eq!(bd.bar_groups().len(), 3);
     }
 }

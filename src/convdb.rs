@@ -9,14 +9,15 @@
 //! Field numbers were mapped against the language_server's JSON for the same rows:
 //! `gen_metadata.data` = GeneratorMetadata { 1: chatModel, 2: stepIndices, 4: executionId },
 //! chatModel { 4: usage, 9: chatStartMetadata { 2: checkpointIndex, 10: contextWindowMetadata
-//! { 1: estimatedTokensUsed, 4: maxContextTokens } }, 11: timeToFirstToken, 12: streamingDuration,
+//! { 1: estimatedTokensUsed, 3: tokenBreakdown { 1: groups { 2: type, 4: numTokens, 5: children
+//! { 1: name, 3: numTokens } }, 2: totalTokens }, 4: maxContextTokens } }, 11: timeToFirstToken,
 //! 19: responseModel, 21: modelDisplayName }, usage { 2: input, 3: output, 4: cacheWrite,
 //! 5: cacheRead, 9: thinkingOutput, 10: responseOutput, 11: responseId }.
 //! `steps.metadata` = { 1: createdAt { 1: seconds }, 12: executionId }.
 //! `trajectory_metadata_blob.data` = { 1: workspace { 1: folderUri, 3: repository { 1: computedName },
 //! 4: branchName }, 2: createdTime, 6: rootConversationId, 8: subagentSpec { 1: typeName, 2: role } }.
 
-use crate::call::{Call, ModelId, Tokens};
+use crate::call::{Call, CtxBreakdown, CtxItem, ModelId, Tokens};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::fs;
@@ -334,6 +335,7 @@ fn call_from_pb(data: &[u8]) -> Call {
         },
         ctx_used: pb_u64(ctx, 1).unwrap_or(0),
         ctx_max: pb_u64(ctx, 4).unwrap_or(0),
+        ctx_breakdown: pb_bytes(ctx, 3).and_then(breakdown_from_pb),
         // int32 -1 is stored as a 64-bit two's-complement varint.
         checkpoint: pb_u64(start, 2).map(|v| v as i64).unwrap_or(-1),
         ttft_ms: pb_bytes(cm, 11).and_then(pb_duration_ms),
@@ -343,6 +345,28 @@ fn call_from_pb(data: &[u8]) -> Call {
         execution_id: str_field(data, 4),
         ..Default::default()
     }
+}
+
+fn breakdown_from_pb(buf: &[u8]) -> Option<CtxBreakdown> {
+    let total = pb_u64(buf, 2).unwrap_or(0);
+    let raw = pb_all_bytes(buf, 1).into_iter().map(|g| {
+        let kind = CtxBreakdown::kind_from_pb(pb_u64(g, 2).unwrap_or(0));
+        let tokens = pb_u64(g, 4).unwrap_or(0);
+        let children = if kind == "chat" {
+            Vec::new()
+        } else {
+            pb_all_bytes(g, 5)
+                .into_iter()
+                .filter_map(|c| {
+                    let name = str_field(c, 1)?;
+                    let tokens = pb_u64(c, 3).unwrap_or(0);
+                    (tokens > 0).then_some(CtxItem { name, tokens })
+                })
+                .collect()
+        };
+        (kind, tokens, children)
+    });
+    CtxBreakdown::from_raw_groups(total, raw)
 }
 
 fn meta_from_pb(id: &str, meta: &[u8]) -> ConvMeta {
@@ -443,6 +467,44 @@ fn pb_bytes(buf: &[u8], field: u64) -> Option<&[u8]> {
         PbVal::Bytes(b) => Some(b),
         _ => None,
     }
+}
+
+fn pb_all_bytes(buf: &[u8], target: u64) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < buf.len() {
+        let Some(key) = read_varint(buf, &mut i) else { break };
+        let field = key >> 3;
+        let wt = key & 7;
+        if field == 0 {
+            break;
+        }
+        match wt {
+            0 => {
+                if read_varint(buf, &mut i).is_none() {
+                    break;
+                }
+            }
+            2 => {
+                let Some(len) = read_varint(buf, &mut i).map(|n| n as usize) else { break };
+                let Some(end) = i.checked_add(len).filter(|&e| e <= buf.len()) else { break };
+                if field == target {
+                    out.push(&buf[i..end]);
+                }
+                i = end;
+            }
+            1 => {
+                let Some(end) = i.checked_add(8).filter(|&e| e <= buf.len()) else { break };
+                i = end;
+            }
+            5 => {
+                let Some(end) = i.checked_add(4).filter(|&e| e <= buf.len()) else { break };
+                i = end;
+            }
+            _ => break,
+        }
+    }
+    out
 }
 
 fn pb_u64(buf: &[u8], field: u64) -> Option<u64> {
@@ -779,5 +841,30 @@ mod tests {
         assert_eq!(by_id[id2].sig.unwrap().len, 6 + 9);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decodes_token_breakdown_from_context_window_metadata_pb() {
+        let tool_child = Msg::default().bytes(1, b"run_command").u64(3, 691);
+        let tools_grp = Msg::default().u64(2, 2).u64(3, 1).u64(4, 9544).msg(5, tool_child);
+        let sys_child = Msg::default().bytes(1, b"artifacts").u64(3, 1269);
+        let sys_grp = Msg::default().u64(2, 1).u64(3, 1).u64(4, 3324).msg(5, sys_child);
+        let chat_child = Msg::default().bytes(1, b"0: USER_INPUT").u64(3, 224);
+        let chat_grp = Msg::default().u64(2, 7).u64(4, 223630).msg(5, chat_child);
+        let tb = Msg::default().msg(1, sys_grp).msg(1, tools_grp).msg(1, chat_grp).u64(2, 236498);
+        let ctx = Msg::default().u64(1, 236498).msg(3, tb).u64(4, 512000);
+        let cm = Msg::default().msg(9, Msg::default().msg(10, ctx));
+        let row = Msg::default().msg(1, cm).encode();
+
+        let call = call_from_pb(&row);
+        assert_eq!(call.ctx_used, 236498);
+        assert_eq!(call.ctx_max, 512000);
+        let bd = call.ctx_breakdown.expect("protobuf token_breakdown should decode");
+        assert_eq!(bd.total, 236498);
+        let kinds: Vec<&str> = bd.groups.iter().map(|g| g.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["tools", "system", "chat"]);
+        assert_eq!(bd.groups[0].items, vec![CtxItem { name: "run_command".into(), tokens: 691 }]);
+        assert_eq!(bd.groups[1].items, vec![CtxItem { name: "artifacts".into(), tokens: 1269 }]);
+        assert!(bd.groups[2].items.is_empty());
     }
 }

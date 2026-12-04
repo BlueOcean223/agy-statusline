@@ -4,6 +4,7 @@
 //! requests; see `Engine::today_totals`.)
 
 use super::{CallOwners, Clock, Engine, LiveCall, MAX_SUBS, parse_ts};
+use crate::call::{CtxBarGroup, CtxBreakdown};
 use crate::config::{BarLook, BarSegments, Config, OnlinePrices};
 use crate::git::GitInfo;
 use crate::miss::{MissInfo, miss_scan};
@@ -222,6 +223,7 @@ impl<'a> ViewReq<'a> {
             resp_model: last.map(|c| c.model.raw.clone()),
             ctx_used: last.map(|c| c.ctx_used),
             ctx_max,
+            ctx_breakdown: last.and_then(|c| c.ctx_breakdown.as_ref()).map(CtxBreakdown::bar_groups),
             compactions,
             cache_read: last.map(|c| c.tokens.cache_read),
             cache_write: last.map(|c| c.tokens.cache_write),
@@ -366,6 +368,8 @@ pub struct AgentLine {
     pub resp_model: Option<String>,
     pub ctx_used: Option<u64>,
     pub ctx_max: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx_breakdown: Option<Vec<CtxBarGroup>>,
     pub compactions: usize,
     pub cache_read: Option<u64>,
     pub cache_write: Option<u64>,

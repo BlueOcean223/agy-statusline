@@ -5,6 +5,11 @@
 ## [Unreleased]
 
 ### 改进与修复 (Fixed & Improved)
+- **适配 Antigravity 2.38.0：上下文构成拆分、动态标签标题、隐私联动、同步 `preload.js` 与中文翻译升级**：
+  - **上下文窗口构成拆分（`tokenBreakdown`）**：直接解析最新一次 `GetCascadeTrajectoryGeneratorMetadata`（以及只读 SQLite `gen_metadata`）自带的 `contextWindowMetadata.tokenBreakdown`，零额外 RPC 获取系统提示词、内置工具、MCP 工具、规则、技能、子代理、插件、工作流与对话历史的分项 Token 及 Top 子明细；在右侧面板 `Overview` 新增「上下文构成」彩色分布卡片（点击各类别可展开查看具体工具/提示区块明细），并在输入框状态栏上下文圆环的悬停提示中同步展示指令与工具、各分项、对话历史与可用空间。
+  - **动态右侧标签标题（`setTabTitle`）**：同步 2.38.0 官方 `web/preload.js`（含 `__ANTIGRAVITY_SIDECAR_CONFIG__` / `__ANTIGRAVITY_SIDECAR_SEARCH__`、远程宿主延迟解析 `projectId`、`addArtifactComment` 的 `sidecarViewLink` 与 `window.sidecar.ui.setTabTitle()`），默认在右侧辅助面板标签页实时展示当前上下文占比与对话花费（如 `37% · $1.73`，运行中附带 `●`），可在 `Settings` 关闭并即时恢复默认 `Statusline`。
+  - **联动「隐藏姓名和邮箱」隐私模式**：自动读取 Antigravity `app_storage.json` 中的 `hideAccountInfo` 开关（无需开启调试端口）；开启后 `/api/panel` 与 `/api/usage` 停止返回打码邮箱，右侧面板 `Usage` 页顶部自动切换为「隐私模式 · 套餐档次」，关闭后实时恢复。
+  - **升级中文词典、正则规则与翻译器 v14**：`i18n/translator.js` 合入上游 `agy-zh-pack` v13 已离页节点跳过修复并新增按容器语境覆盖机制（修正 2.38.0 上下文窗口弹窗 `context-usage-panel` 中 `Free` 被误译为「免费」的问题，改为「可用」，并将 `75K of 512K tokens` 译为 `75K / 512K tokens`）；内置 `i18n/zh-CN.json` 更新至 3,745 条、`i18n/zh-CN.rules.json` 更新至 145 条，合并上游新增词条并补充 2.38.0 节日雪景、上下文窗口弹窗、账号隐私、自动化续写同对话、按站点管理 Cookie 与 Live Voice 通话评分等文案。
 - **修复在线价格表新增模型被内置通配规则遮蔽**：`effective_model_rules()` 现在会为在线 `prices.json` 中尚未内置的模型同时生成模型 ID 与显示名称匹配规则，并按模式长度降序插入到更短的家族兜底规则（如 `gemini`、`flash`、`opus`、`sonnet`）之前，避免新发布或仅在线更新的模型（如 `claude-opus-4-5` 或未来新模型）被内置兜底规则截胡；用户显式配置的同名自定义规则仍优先保留。
 - **补充 Antigravity 2.37.0 新增界面中文词条**：内置 `i18n/zh-CN.json` 增补 15 条 2.37.0 新文案（共 3,674 条），覆盖模型选择器套餐升级引导、View Usage 面板剩余百分比（`% left`）、插件缺少授权链接提示以及组织策略禁用插件/市场提示。
 
