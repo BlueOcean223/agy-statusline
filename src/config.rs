@@ -6,8 +6,9 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Price rates (USD per 1M tokens) effective before `until_ms` (or open-ended when `None`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -630,6 +631,74 @@ pub fn find_cli_data_dir(app_data: &Path) -> PathBuf {
     app_data.parent().unwrap_or(app_data).join("antigravity-cli")
 }
 
+/// Locates Antigravity's Electron `userData` directory (where `DevToolsActivePort` and
+/// `app_storage.json` live).
+pub fn find_user_data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let base = dirs::home_dir()?.join("Library/Application Support/Antigravity");
+    #[cfg(target_os = "windows")]
+    let base = PathBuf::from(env::var("APPDATA").ok()?).join("Antigravity");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let base = dirs::config_dir()?.join("Antigravity");
+    Some(base)
+}
+
+/// Locates Antigravity's `app_storage.json`, or `AGY_APP_STORAGE_FILE` when overridden.
+pub fn find_app_storage_file() -> Option<PathBuf> {
+    if let Ok(p) = env::var("AGY_APP_STORAGE_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    Some(find_user_data_dir()?.join("app_storage.json"))
+}
+
+/// Reads Antigravity 2.38+'s `hideAccountInfo` ("Hide name and email") preference from
+/// `app_storage.json`. Fails closed (`false`) when missing or unreadable.
+pub fn read_hide_account_info(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    match val.get("hideAccountInfo") {
+        Some(serde_json::Value::String(s)) => s == "true",
+        Some(serde_json::Value::Bool(b)) => *b,
+        _ => false,
+    }
+}
+
+struct StorageBoolCache {
+    path: PathBuf,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    value: bool,
+}
+
+/// Returns whether Antigravity's "Hide name and email" privacy toggle is currently enabled,
+/// re-reading `app_storage.json` only when its path, mtime, or byte length changes.
+pub fn antigravity_hide_account_info() -> bool {
+    let Some(path) = find_app_storage_file() else {
+        return false;
+    };
+    let stamp = fs::metadata(&path).ok().map(|m| (m.modified().ok(), m.len()));
+    static CACHE: OnceLock<Mutex<Option<StorageBoolCache>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        if let Some(c) = guard.as_ref()
+            && c.path == path
+            && c.stamp == stamp
+        {
+            return c.value;
+        }
+        let value = if stamp.is_some() { read_hide_account_info(&path) } else { false };
+        *guard = Some(StorageBoolCache { path, stamp, value });
+        return value;
+    }
+    read_hide_account_info(&path)
+}
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
@@ -957,6 +1026,30 @@ mod tests {
         assert!((cfg.costly_call_usd - 0.50).abs() < 1e-9);
         let has_bad = fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".bad-"));
         assert!(has_bad, "corrupt config.toml should be backed up to .bad-*");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_antigravity_hide_account_info_from_app_storage() {
+        let dir = std::env::temp_dir().join(format!("agy-app-storage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app_storage.json");
+
+        assert!(!read_hide_account_info(&file));
+
+        fs::write(&file, r#"{"hideAccountInfo":"true","other":"1"}"#).unwrap();
+        assert!(read_hide_account_info(&file));
+
+        fs::write(&file, r#"{"hideAccountInfo":"false"}"#).unwrap();
+        assert!(!read_hide_account_info(&file));
+
+        fs::write(&file, r#"{"hideAccountInfo":true}"#).unwrap();
+        assert!(read_hide_account_info(&file));
+
+        fs::write(&file, "not json").unwrap();
+        assert!(!read_hide_account_info(&file));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

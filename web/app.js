@@ -1189,7 +1189,14 @@
     const avgPct = avgVal > 0 ? Math.min(96, (avgVal / maxUsd) * 100) : 0;
 
     const acct = u.account;
-    const acctTxt = acct ? `${acct.masked}${acct.tier ? ' · ' + acct.tier.replace(/^Google AI\s*/i, '') : ''}` : '每日用量统计';
+    const acctTier = acct?.tier ? acct.tier.replace(/^Google AI\s*/i, '') : '';
+    const acctHidden = !!(u.hideAccountInfo || last?.hideAccountInfo);
+    const acctTxt = acctHidden
+      ? (acctTier ? `隐私模式 · ${acctTier}` : '隐私模式')
+      : acct && acct.masked
+        ? `${acct.masked}${acctTier ? ' · ' + acctTier : ''}`
+        : (acctTier || '每日用量统计');
+    const acctTip = acctHidden ? '已随 Antigravity「隐藏姓名和邮箱」隐藏账号邮箱' : acctTxt;
 
     const barsHtml = barItems.map((d, idx) => {
       const showVal = (!isWeekly && barItems.length <= 7 && d.usd > 0) || (d.usd > 0 && (d.isToday || d.date === peakDate));
@@ -1262,7 +1269,7 @@
     panelUsage.innerHTML = `
       <!-- Top Account Row -->
       <div class="usage-top">
-        <span class="acct-badge" title="${esc(acctTxt)}">${esc(acctTxt)}</span>
+        <span class="acct-badge" title="${esc(acctTip)}">${esc(acctTxt)}</span>
         <button type="button" class="pill-btn sm" id="btn-usage-refresh" title="刷新用量与热力图">↻ 刷新</button>
       </div>
 
@@ -2188,7 +2195,9 @@
       lastJson = text;
       const p = JSON.parse(text);
       if (!p.id) { renderEmpty(p.error || '还没有对话'); return; }
+      const prevHideAcct = last ? !!last.hideAccountInfo : null;
       last = p;
+      const hideAcctChanged = prevHideAcct !== null && prevHideAcct !== !!p.hideAccountInfo;
 
       const recents = p.recent || [];
       const hostEntry = hostConvId ? recents.find((c) => c.id === hostConvId) : recents[0];
@@ -2203,6 +2212,14 @@
 
       renderStrip(p);
       renderPanels(p, false);
+      if (hideAcctChanged) {
+        if (activeTab === 'usage') {
+          if (usageData) renderUsage();
+          loadUsage();
+        } else {
+          usageData = null;
+        }
+      }
     } catch (err) {
       setConnError(err?.message || '连接中断');
       console.error('statusline poll failed:', err);

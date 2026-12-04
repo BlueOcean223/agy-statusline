@@ -112,6 +112,15 @@ fn requires_ui_token(method: &str, path: &str) -> bool {
     method != "GET" || path == "/api/checkpoint"
 }
 
+/// Applies Antigravity's "Hide name and email" privacy setting to side-panel JSON payloads so the
+/// masked email is withheld while screen-sharing or streaming.
+fn apply_privacy_redaction(out: &mut Value, hide_account: bool) {
+    out["hideAccountInfo"] = json!(hide_account);
+    if hide_account && let Some(acct) = out.get_mut("account").and_then(Value::as_object_mut) {
+        acct.insert("masked".into(), json!(""));
+    }
+}
+
 fn handle_client(stream: TcpStream, ui_token: String) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -200,6 +209,7 @@ fn handle_client(stream: TcpStream, ui_token: String) {
             let online = active_online_prices(cfg.online_data_sync);
             let mut out = crate::live::panel_json(LIVE.get(), conv_id, &cfg, online.as_ref());
             out["config"] = serde_json::to_value(&cfg).unwrap_or(Value::Null);
+            apply_privacy_redaction(&mut out, crate::config::antigravity_hide_account_info());
             send_response(stream, 200, "application/json", &serde_json::to_vec(&out).unwrap_or_default());
         }
         ("GET", "/api/checkpoint") => {
@@ -233,7 +243,7 @@ fn handle_client(stream: TcpStream, ui_token: String) {
                     store.plugin_data.clone(),
                 ))
             });
-            let out = match snap {
+            let mut out = match snap {
                 Some((history, samples, mut cli_snap, ad, cd, pd)) => usage::build_usage_view(
                     &history,
                     &samples,
@@ -248,6 +258,7 @@ fn handle_client(stream: TcpStream, ui_token: String) {
                 ),
                 None => json!({ "days": [], "error": "usage history initializing" }),
             };
+            apply_privacy_redaction(&mut out, crate::config::antigravity_hide_account_info());
             send_response(stream, 200, "application/json", &serde_json::to_vec(&out).unwrap_or_default());
         }
         ("GET", "/api/usage/day") => {
@@ -477,5 +488,22 @@ mod tests {
         assert!(requires_ui_token("GET", "/api/checkpoint"));
         assert!(!requires_ui_token("GET", "/api/panel"));
         assert!(!requires_ui_token("GET", "/api/usage"));
+    }
+
+    #[test]
+    fn privacy_redaction_clears_masked_email_only_when_enabled() {
+        let mut off =
+            json!({ "account": { "key": "abcd1234", "masked": "ab***12@example.com", "tier": "Google AI Ultra" } });
+        apply_privacy_redaction(&mut off, false);
+        assert_eq!(off["hideAccountInfo"], json!(false));
+        assert_eq!(off["account"]["masked"], json!("ab***12@example.com"));
+
+        let mut on =
+            json!({ "account": { "key": "abcd1234", "masked": "ab***12@example.com", "tier": "Google AI Ultra" } });
+        apply_privacy_redaction(&mut on, true);
+        assert_eq!(on["hideAccountInfo"], json!(true));
+        assert_eq!(on["account"]["masked"], json!(""));
+        assert_eq!(on["account"]["tier"], json!("Google AI Ultra"));
+        assert_eq!(on["account"]["key"], json!("abcd1234"));
     }
 }

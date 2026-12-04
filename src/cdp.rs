@@ -81,13 +81,7 @@ fn devtools_port_file() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("AGY_DEVTOOLS_PORT_FILE") {
         return Some(PathBuf::from(p));
     }
-    #[cfg(target_os = "macos")]
-    let base = dirs::home_dir()?.join("Library/Application Support/Antigravity");
-    #[cfg(target_os = "windows")]
-    let base = PathBuf::from(std::env::var("APPDATA").ok()?).join("Antigravity");
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let base = dirs::config_dir()?.join("Antigravity");
-    Some(base.join("DevToolsActivePort"))
+    Some(crate::config::find_user_data_dir()?.join("DevToolsActivePort"))
 }
 
 fn devtools_port() -> Option<u16> {
