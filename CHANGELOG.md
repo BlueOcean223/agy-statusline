@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [v0.5.4] - 2026-12-04
+
 ### 改进与修复 (Fixed & Improved)
 - **适配 Antigravity 2.38.0：上下文构成拆分、动态标签标题、隐私联动、同步 `preload.js` 与中文翻译升级**：
   - **上下文窗口构成拆分（`tokenBreakdown`）**：直接解析最新一次 `GetCascadeTrajectoryGeneratorMetadata`（以及只读 SQLite `gen_metadata`）自带的 `contextWindowMetadata.tokenBreakdown`，零额外 RPC 获取系统提示词、内置工具、MCP 工具、规则、技能、子代理、插件、工作流与对话历史的分项 Token 及 Top 子明细；在右侧面板 `Overview` 新增「上下文构成」彩色分布卡片（点击各类别可展开查看具体工具/提示区块明细），并在输入框状态栏上下文圆环的悬停提示中同步展示指令与工具、各分项、对话历史与可用空间。
@@ -129,7 +131,8 @@
 - 统一由实时引擎驱动右侧辅助面板，移除旧版 transcript 桥接代码。
 - 修复 Antigravity 重启后查找未加载对话、按模型列表匹配首页额度组、跟随系统明暗主题、`language_server` 断开后自动退出以及面板轮询同步等问题。
 
-[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.4...HEAD
+[v0.5.4]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.3...v0.5.4
 [v0.5.3]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.2...v0.5.3
 [v0.5.2]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.1...v0.5.2
 [v0.5.1]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.0...v0.5.1
