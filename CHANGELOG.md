@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [v0.5.5] - 2026-12-09
+
 ### 新增 (Added)
 - **右侧面板与状态栏悬停提示中英文切换（`panel_lang`）**：在 `Settings → 语言与调试启动` 新增「面板与状态栏提示语言」选项（`中文` / `English` / `跟随汉化`，默认保持 `中文`），即时切换整个右侧面板 5 个标签页及状态栏悬停提示语言并持久化至 `config.toml`。
 - **AI Credits 余额展示**：直接解析 `GetUserStatus` 返回的 `userTier.availableCredits`（零额外 RPC），有余额数据时在 `Overview` 额度卡片与 `Usage` 顶部账号栏展示可用点数及起用阈值状态。
@@ -146,7 +148,8 @@
 - 统一由实时引擎驱动右侧辅助面板，移除旧版 transcript 桥接代码。
 - 修复 Antigravity 重启后查找未加载对话、按模型列表匹配首页额度组、跟随系统明暗主题、`language_server` 断开后自动退出以及面板轮询同步等问题。
 
-[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.5...HEAD
+[v0.5.5]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.4...v0.5.5
 [v0.5.4]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.3...v0.5.4
 [v0.5.3]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.2...v0.5.3
 [v0.5.2]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.1...v0.5.2
