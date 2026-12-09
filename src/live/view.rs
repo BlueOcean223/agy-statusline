@@ -119,17 +119,21 @@ impl<'a> ViewReq<'a> {
                     .collect()
             })
             .unwrap_or_default();
+        let banked_resets = banked_reset_views(&self.eng.quota);
         BarPayload {
             today: today.usd,
             today_cli: today.cli_usd,
             costly_threshold: self.cfg.costly_call_usd,
             price_source: self.pricer.source().to_string(),
             quota_groups,
+            banked_resets,
             views: panes.iter().map(|id| (id.clone(), self.view(id))).collect(),
             opts: BarOpts {
                 enabled: self.cfg.bar_enabled,
                 seg: self.cfg.bar_segments.clone(),
                 look: self.cfg.bar_look.clone(),
+                lang: self.cfg.effective_panel_lang().to_string(),
+                toolbar_shortcut: self.cfg.toolbar_shortcut,
             },
             error: self.eng.last_error.clone(),
         }
@@ -335,6 +339,9 @@ pub struct BarPayload {
     pub costly_threshold: f64,
     pub price_source: String,
     pub quota_groups: Vec<QuotaGroup>,
+    /// Available banked quota resets from `RetrieveUserQuotaSummary.bankedResets` (Antigravity 2.38+).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub banked_resets: Vec<BankedResetView>,
     /// One per pane, by conversation id.
     pub views: BTreeMap<String, View>,
     pub opts: BarOpts,
@@ -349,11 +356,23 @@ pub struct QuotaGroup {
     pub buckets: Vec<QuotaView>,
 }
 
+fn is_default_lang(s: &str) -> bool {
+    s.is_empty() || s == "zh"
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct BarOpts {
     pub enabled: bool,
     pub seg: BarSegments,
     pub look: BarLook,
+    #[serde(default, skip_serializing_if = "is_default_lang")]
+    pub lang: String,
+    #[serde(skip_serializing_if = "is_true")]
+    pub toolbar_shortcut: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -411,7 +430,23 @@ pub struct View {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BankedResetView {
+    pub label: String,
+    pub remaining_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expire_ms: Option<i64>,
+    pub claimable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ineligible_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bucket_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QuotaView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket_id: Option<String>,
     pub window: String,
     pub used: f64,
     pub reset_ms: Option<i64>,
@@ -421,12 +456,79 @@ pub struct QuotaView {
     pub elapsed: Option<f64>,
 }
 
+fn parse_ts_value(v: &Value) -> Option<i64> {
+    if let Some(s) = v.as_str() {
+        return parse_ts(s);
+    }
+    let secs = v.get("seconds").and_then(|s| s.as_i64().or_else(|| s.as_str().and_then(|t| t.parse().ok())))?;
+    let nanos = v.get("nanos").and_then(Value::as_i64).unwrap_or(0);
+    Some(secs.saturating_mul(1000).saturating_add(nanos / 1_000_000))
+}
+
+fn parse_ineligible_reason(v: &Value) -> Option<String> {
+    if let Some(code) = v.as_i64() {
+        return match code {
+            1 => Some("usage_below_threshold".into()),
+            2 => Some("plan_manager_only".into()),
+            _ => None,
+        };
+    }
+    let s = v.as_str()?.trim();
+    if s.is_empty() || s.ends_with("UNSPECIFIED") {
+        return None;
+    }
+    Some(s.trim_start_matches("BANKED_QUOTA_RESET_INELIGIBLE_REASON_").to_ascii_lowercase())
+}
+
+fn banked_reset_views(quota: &Value) -> Vec<BankedResetView> {
+    let mut rows: Vec<(i64, String, BankedResetView)> = quota["bankedResets"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    let count = r["remainingCount"]
+                        .as_u64()
+                        .or_else(|| r["remainingCount"].as_str().and_then(|s| s.parse().ok()))
+                        .unwrap_or(0);
+                    let remaining_count = u32::try_from(count).ok().filter(|&n| n > 0)?;
+                    let reset_id = r["resetId"].as_str().unwrap_or("").to_string();
+                    let label = r["displayLabel"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Gemini quota reset")
+                        .to_string();
+                    let expire_ms = parse_ts_value(&r["expireTime"]);
+                    let claimable = r["claimable"].as_bool().unwrap_or(false);
+                    let ineligible_reason =
+                        if claimable { None } else { parse_ineligible_reason(&r["ineligibleReason"]) };
+                    let bucket_ids: Vec<String> = r["bucketIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                        .collect();
+                    Some((
+                        expire_ms.unwrap_or(i64::MAX),
+                        reset_id,
+                        BankedResetView { label, remaining_count, expire_ms, claimable, ineligible_reason, bucket_ids },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    rows.into_iter().map(|(_, _, view)| view).collect()
+}
+
 fn quota_views(group: &Value, now: i64) -> Vec<QuotaView> {
     let mut out: Vec<QuotaView> = group["buckets"]
         .as_array()
         .map(|bs| {
             bs.iter()
+                .filter(|b| b["disabled"].as_bool() != Some(true))
                 .map(|b| {
+                    let bucket_id = b["bucketId"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
                     let window = b["window"].as_str().unwrap_or("").to_string();
                     let remaining = b["remainingFraction"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0);
                     let reset_ms = b["resetTime"].as_str().and_then(parse_ts);
@@ -442,7 +544,7 @@ fn quota_views(group: &Value, now: i64) -> Vec<QuotaView> {
                     // Rounded so the pushed payload only changes when the shown numbers can.
                     let elapsed = elapsed.map(|e| (e * 1000.0).round() / 1000.0);
                     let pace = elapsed.map(|e| (((1.0 - remaining) - e) * 1000.0).round() / 1000.0);
-                    QuotaView { window, used: 1.0 - remaining, reset_ms, pace, elapsed }
+                    QuotaView { bucket_id, window, used: 1.0 - remaining, reset_ms, pace, elapsed }
                 })
                 .collect()
         })

@@ -7,6 +7,18 @@
   'use strict';
   if (window.__agyBar) { try { window.__agyBar.destroy(); } catch (e) {} }
 
+  // Antigravity 2.38+ SSH remote windows expose `window.sshRemote.kind === 'ssh'` and talk
+  // to a remote language_server; skip mounting the local statusline and reporting remote
+  // cascade IDs back to the local sidecar (i18n translation still runs normally).
+  if (window.sshRemote && window.sshRemote.kind === 'ssh') {
+    window.__agyBar = {
+      panes() { return { panes: [], hasData: true, remote: true }; },
+      update() {},
+      destroy() { delete window.__agyBar; },
+    };
+    return;
+  }
+
   const BAR = 'agy-statusline-bar';
   const TIP = 'agy-statusline-tip';
   const INPUT = '[data-testid="agent-input-box"]';
@@ -27,21 +39,31 @@
   let timer = 0;
   const costlySeen = new Map();
 
-  const fmtIdle = (ms) => {
+  const isEn = (langOverride) => (langOverride || (data && data.opts && data.opts.lang)) === 'en';
+  const L = (zh, en, langOverride) => (isEn(langOverride) ? en : zh);
+
+  const fmtIdle = (ms, langOverride) => {
     const n = Math.max(0, Number(ms) || 0);
+    if (isEn(langOverride)) {
+      if (n < 60e3) return Math.round(n / 1000) + 's';
+      if (n < 3600e3) return Math.round(n / 60e3) + 'm';
+      return (n / 3600e3).toFixed(1) + 'h';
+    }
     if (n < 60e3) return Math.round(n / 1000) + ' 秒';
     if (n < 3600e3) return Math.round(n / 60e3) + ' 分钟';
     return (n / 3600e3).toFixed(1) + ' 小时';
   };
   // Why a call missed the cache, in one line. The side panel uses it too (window.__agyBar.missExplain).
-  const missExplain = (m) => {
+  const missExplain = (m, langOverride) => {
     if (!m) return '';
-    if (m.cause === 'user') return '你隔了 ' + fmtIdle(m.idleMs) + ' 才发下一条消息';
-    if (m.cause === 'turn') return '一轮中间停了 ' + fmtIdle(m.idleMs) + '（长命令、等你批准、等子代理）';
-    if (m.cause === 'wait') return '隔了 ' + fmtIdle(m.idleMs) + ' 才发下一次请求（agy CLI）';
-    if (m.cause === 'compact') return '上下文刚被压缩或截短';
-    if (m.cause === 'model') return '换了模型（上一大调用：' + (m.fromModel || '其他模型') + '）';
-    if (m.cause === 'other') return '离上一次调用结束仅隔 ' + fmtIdle(m.idleMs) + ' 也未命中（服务端缓存未接上或前缀变化）';
+    const en = isEn(langOverride);
+    const idl = fmtIdle(m.idleMs, langOverride);
+    if (m.cause === 'user') return en ? 'Idle ' + idl + ' before your next message' : '你隔了 ' + idl + ' 才发下一条消息';
+    if (m.cause === 'turn') return en ? 'Paused ' + idl + ' mid-turn (long command, approval, or subagent)' : '一轮中间停了 ' + idl + '（长命令、等你批准、等子代理）';
+    if (m.cause === 'wait') return en ? 'Waited ' + idl + ' before the next request (agy CLI)' : '隔了 ' + idl + ' 才发下一次请求（agy CLI）';
+    if (m.cause === 'compact') return en ? 'Context was just compacted or truncated' : '上下文刚被压缩或截短';
+    if (m.cause === 'model') return en ? 'Switched model (previous large call: ' + (m.fromModel || 'other model') + ')' : '换了模型（上一大调用：' + (m.fromModel || '其他模型') + '）';
+    if (m.cause === 'other') return en ? 'Missed even though only ' + idl + ' elapsed (server cache eviction or prefix change)' : '离上一次调用结束仅隔 ' + idl + ' 也未命中（服务端缓存未接上或前缀变化）';
     return String(m.cause || '');
   };
 
@@ -288,8 +310,10 @@
   const modelBaseName = (label) =>
     String(label || '').replace(/\s*\([^)]*\)\s*$/, '').toLowerCase().trim().replace(/[\s.]+/g, '-');
   // Only compare Gemini and Claude labels (Orchestrator / GPT-OSS use distinct backend IDs).
-  // Dots and hyphens are equivalent, and Claude API responses may append the reasoning level
-  // (e.g. "Claude Opus 5.5 (High)" or "Claude Opus 5.5" → "claude-opus-5-5-high").
+  // Dots and hyphens are equivalent, and both Gemini (under 2.39+ Guided Model Selection) and
+  // Claude may append a reasoning effort suffix on the backend ID (e.g. "Gemini 3.8 Flash" →
+  // "gemini-3.8-flash-high", "Claude Opus 5.5" → "claude-opus-5-5-xhigh", or "(Extra)" ↔ "-xhigh").
+  const EFFORT_SUFFIX_RE = /^(low|medium|high|xhigh|max|minimal|thinking)$/;
   const modelMismatch = (display, resp) => {
     if (!display || !resp) return false;
     const d = String(display).trim();
@@ -301,8 +325,9 @@
     if (m) {
       const qual = m[1].toLowerCase().trim().replace(/\s+/g, '-');
       if (r === base + '-' + qual) return false;
+      if (qual === 'extra' && r === base + '-xhigh') return false;
     }
-    if (/^claude\b/i.test(d) && r.startsWith(base + '-') && /^(high|medium|low|max|thinking)$/.test(r.slice(base.length + 1))) {
+    if (r.startsWith(base + '-') && EFFORT_SUFFIX_RE.test(r.slice(base.length + 1))) {
       return false;
     }
     return true;
@@ -318,9 +343,9 @@
     } else if (odd && forSub && !isPlaceholderModel(a.respModel)) {
       parts.push(dim(a.respModel, 'odd'));
     }
-    const tipText = '界面模型：' + a.model +
-      (a.respModel ? '\n接口返回：' + a.respModel : '') +
-      (odd ? '\n注意：接口实际返回的模型名与界面显示不一致' : '');
+    const tipText = L('界面模型：', 'Model: ') + a.model +
+      (a.respModel ? L('\n接口返回：', '\nAPI response: ') + a.respModel : '') +
+      (odd ? L('\n注意：接口实际返回的模型名与界面显示不一致', '\nNote: API model differs from displayed model') : '');
     return seg('model', icon('model', look), parts, tipText);
   };
 
@@ -331,7 +356,7 @@
     return b;
   };
 
-  const CTX_KIND = {
+  const CTX_KIND_ZH = {
     system: '系统提示词',
     tools: '内置工具',
     mcp: 'MCP 工具',
@@ -344,6 +369,20 @@
     chat: '对话历史',
     other: '其他',
   };
+  const CTX_KIND_EN = {
+    system: 'System prompt',
+    tools: 'Built-in tools',
+    mcp: 'MCP tools',
+    rules: 'Rules',
+    skills: 'Skills',
+    subagents: 'Subagents',
+    plugins: 'Plugins',
+    workflows: 'Workflows',
+    flows: 'Flows',
+    chat: 'Conversation',
+    other: 'Other',
+  };
+  const ctxKindLabel = (k) => (isEn() ? CTX_KIND_EN[k] : CTX_KIND_ZH[k]) || k;
 
   const ctxSeg = (a, look) => {
     if (a.ctxUsed == null) return null;
@@ -357,49 +396,52 @@
     let bdBlock = '';
     if (Array.isArray(a.ctxBreakdown) && a.ctxBreakdown.length) {
       const denom = a.ctxMax || a.ctxUsed || a.ctxBreakdown.reduce((s, g) => s + (g.tokens || 0), 0);
-      const share = (n) => denom > 0 ? '（' + Math.round((n / denom) * 100) + '%）' : '';
+      const share = (n) => denom > 0 ? (isEn() ? ' (' + Math.round((n / denom) * 100) + '%)' : '（' + Math.round((n / denom) * 100) + '%）') : '';
       const chatGrp = a.ctxBreakdown.find((g) => g.kind === 'chat');
       const instGrps = a.ctxBreakdown.filter((g) => g.kind !== 'chat' && g.tokens > 0);
       const instTok = instGrps.reduce((s, g) => s + g.tokens, 0);
-      const lines = ['\n上下文构成：'];
+      const lines = [L('\n上下文构成：', '\nBreakdown:')];
       if (instTok > 0) {
-        lines.push('  指令与工具：' + fmtTok(instTok) + share(instTok));
-        lines.push('    ' + instGrps.map((g) => (CTX_KIND[g.kind] || g.kind) + ' ' + fmtTok(g.tokens)).join(' · '));
+        lines.push(L('  指令与工具：', '  Instructions & tools: ') + fmtTok(instTok) + share(instTok));
+        lines.push('    ' + instGrps.map((g) => ctxKindLabel(g.kind) + ' ' + fmtTok(g.tokens)).join(' · '));
       }
       if (chatGrp && chatGrp.tokens > 0) {
-        lines.push('  对话历史：' + fmtTok(chatGrp.tokens) + share(chatGrp.tokens));
+        lines.push(L('  对话历史：', '  Conversation: ') + fmtTok(chatGrp.tokens) + share(chatGrp.tokens));
       }
       if (a.ctxMax > 0) {
         const freeTok = Math.max(0, a.ctxMax - a.ctxUsed);
-        lines.push('  可用：' + fmtTok(freeTok) + share(freeTok));
+        lines.push(L('  可用：', '  Free: ') + fmtTok(freeTok) + share(freeTok));
       }
       bdBlock = '\n' + lines.join('\n');
     }
-    const tipText = '上下文窗口：' + Number(a.ctxUsed).toLocaleString() +
-      (a.ctxMax ? ' / ' + Number(a.ctxMax).toLocaleString() + ' token（' + pct(f) + '）' : ' token') +
+    const tipText = L('上下文窗口：', 'Context window: ') + Number(a.ctxUsed).toLocaleString() +
+      (a.ctxMax ? ' / ' + Number(a.ctxMax).toLocaleString() + (isEn() ? ' tokens (' + pct(f) + ')' : ' token（' + pct(f) + '）') : ' tokens') +
       barLine +
       bdBlock +
-      (a.compactions ? '\n已自动压缩上下文 ' + a.compactions + ' 次（可在右侧 Statusline 面板查看压缩摘要）' : '\n尚未发生上下文压缩');
+      (a.compactions
+        ? L('\n已自动压缩上下文 ' + a.compactions + ' 次（可在右侧 Statusline 面板查看压缩摘要）', '\nAuto-compacted ' + a.compactions + 'x (view summary in Statusline panel)')
+        : L('\n尚未发生上下文压缩', '\nNo compaction yet'));
     return seg(key, ctxIcon(f, look), parts, tipText);
   };
 
   const cacheSeg = (a, look) => {
     if (a.cacheHit == null) return null;
     const parts = look.density === 'full' ? [fmtTok(a.cacheRead), pct(a.cacheHit) + ' hit'] : [pct(a.cacheHit) + ' hit'];
-    let tipText = '最近一次调用 Prompt 缓存命中率 ' + pct(a.cacheHit) +
-      '\n缓存读取：' + Number(a.cacheRead || 0).toLocaleString() + ' token';
-    if (a.cacheWrite > 0) tipText += '\n缓存写入：' + Number(a.cacheWrite).toLocaleString() + ' token';
+    let tipText = L('最近一次调用 Prompt 缓存命中率 ', 'Last call prompt cache hit: ') + pct(a.cacheHit) +
+      L('\n缓存读取：', '\nCache read: ') + Number(a.cacheRead || 0).toLocaleString() + (isEn() ? ' tokens' : ' token');
+    if (a.cacheWrite > 0) tipText += L('\n缓存写入：', '\nCache write: ') + Number(a.cacheWrite).toLocaleString() + (isEn() ? ' tokens' : ' token');
     return seg('cache', icon('cache', look), parts, tipText);
   };
 
   const callSegs = (a, sg, look) => {
     const out = [];
     if (a.ttftMs != null && sg.ttft !== false) {
-      out.push(seg('timing', icon('ttft', look), [(a.ttftMs / 1000).toFixed(1) + 's'], '最近一次调用首字延迟 (TTFT)'));
+      out.push(seg('timing', icon('ttft', look), [(a.ttftMs / 1000).toFixed(1) + 's'], L('最近一次调用首字延迟 (TTFT)', 'Last call time to first token (TTFT)')));
     }
     if (a.tps != null && sg.speed !== false) {
       out.push(seg('tokens', icon('speed', look), [Math.round(a.tps) + ' tok/s'],
-        '最近一次调用输出速度：' + Math.round(a.tps) + ' tok/s（输出 ' + fmtTok(a.outTokens) + ' token）'));
+        L('最近一次调用输出速度：' + Math.round(a.tps) + ' tok/s（输出 ' + fmtTok(a.outTokens) + ' token）',
+          'Last call output speed: ' + Math.round(a.tps) + ' tok/s (' + fmtTok(a.outTokens) + ' output tokens)')));
     }
     return out;
   };
@@ -440,36 +482,46 @@
     const parts = [convNode];
     if (today != null) parts.push(dim(fmtUsd(today) + ' today'));
     const scope = v.isSub
-      ? '此子代理累计'
+      ? L('此子代理累计', 'Subagent total')
       : v.includesSubagents === false
-        ? '当前对话累计（不含子代理）'
-        : '当前对话累计（含子代理）';
-    let tipText = '按公开 API 标准价折算（非订阅实际扣费）\n' + scope + '：' + fmtUsdFine(v.costConv);
+        ? L('当前对话累计（不含子代理）', 'Conversation total (excl. subagents)')
+        : L('当前对话累计（含子代理）', 'Conversation total (incl. subagents)');
+    let tipText = L('按公开 API 标准价折算（非订阅实际扣费）\n', 'Estimated at public API rates (not subscription billing)\n') + scope + L('：', ': ') + fmtUsdFine(v.costConv);
     if (v.multiDay && v.costConvToday != null) {
-      tipText += '（其中今日 ' + fmtUsdFine(v.costConvToday) + '）';
+      tipText += L('（其中今日 ' + fmtUsdFine(v.costConvToday) + '）', ' (' + fmtUsdFine(v.costConvToday) + ' today)');
     }
     if (today != null) {
-      tipText += '\n今日全部对话：' + fmtUsdFine(today) + (todayCli > 0 ? '（含 agy CLI ' + fmtUsdFine(todayCli) + '）' : '');
+      tipText += L('\n今日全部对话：', '\nAll conversations today: ') + fmtUsdFine(today) +
+        (todayCli > 0 ? L('（含 agy CLI ' + fmtUsdFine(todayCli) + '）', ' (incl. agy CLI ' + fmtUsdFine(todayCli) + ')') : '');
     }
     if (v.costLast) {
-      tipText += '\n最近一次调用：' + fmtUsdFine(lastTotal) + '（输入 ' + fmtUsdFine(v.costLast.in) + ' · 缓存读 ' + fmtUsdFine(v.costLast.cache) +
-        (v.costLast.cw > 0 ? ' · 缓存写 ' + fmtUsdFine(v.costLast.cw) : '') +
-        ' · 输出 ' + fmtUsdFine(v.costLast.out) + '）';
+      tipText += L('\n最近一次调用：', '\nLast call: ') + fmtUsdFine(lastTotal) +
+        (isEn()
+          ? ' (in ' + fmtUsdFine(v.costLast.in) + ' · cache ' + fmtUsdFine(v.costLast.cache) +
+            (v.costLast.cw > 0 ? ' · write ' + fmtUsdFine(v.costLast.cw) : '') +
+            ' · out ' + fmtUsdFine(v.costLast.out) + ')'
+          : '（输入 ' + fmtUsdFine(v.costLast.in) + ' · 缓存读 ' + fmtUsdFine(v.costLast.cache) +
+            (v.costLast.cw > 0 ? ' · 缓存写 ' + fmtUsdFine(v.costLast.cw) : '') +
+            ' · 输出 ' + fmtUsdFine(v.costLast.out) + '）');
     }
     if (v.lastCallCostly && lastTotal > 0) {
       const m = v.lastCallMiss;
       if (m) {
-        tipText += '\n\n⚠ 高价提醒：最近一次调用缓存未命中（约 ' + Number(m.tok || 0).toLocaleString() +
-          ' token 未走缓存，走缓存可省约 ' + fmtUsdFine(m.usd) + '）\n原因：' + missExplain(m);
+        tipText += isEn()
+          ? '\n\n⚠ Cost alert: cache miss (~' + Number(m.tok || 0).toLocaleString() + ' uncached tokens; caching would save ~' + fmtUsdFine(m.usd) + ')\nCause: ' + missExplain(m)
+          : '\n\n⚠ 高价提醒：最近一次调用缓存未命中（约 ' + Number(m.tok || 0).toLocaleString() +
+            ' token 未走缓存，走缓存可省约 ' + fmtUsdFine(m.usd) + '）\n原因：' + missExplain(m);
       } else {
-        tipText += '\n\n⚠ 高价提醒：缓存已命中，本次费用较高主要来自长上下文或大量输出';
+        tipText += L('\n\n⚠ 高价提醒：缓存已命中，本次费用较高主要来自长上下文或大量输出', '\n\n⚠ Cost alert: cache hit — high cost mainly from long context or large output');
       }
     } else if (v.lastCallMiss) {
       const m = v.lastCallMiss;
-      tipText += '\n最近一次缓存未命中：多花约 ' + fmtUsdFine(m.usd) + '（' + missExplain(m) + '）';
+      tipText += isEn()
+        ? '\nLast cache miss: ~' + fmtUsdFine(m.usd) + ' extra (' + missExplain(m) + ')'
+        : '\n最近一次缓存未命中：多花约 ' + fmtUsdFine(m.usd) + '（' + missExplain(m) + '）';
     }
-    if (v.priceName) tipText += '\n匹配价目：' + v.priceName;
-    if (priceSource) tipText += '\n价格来源：' + (priceSource.startsWith('online') ? '在线价格表 ' + priceSource : '内置价格表');
+    if (v.priceName) tipText += L('\n匹配价目：', '\nPrice rule: ') + v.priceName;
+    if (priceSource) tipText += L('\n价格来源：', '\nPrice source: ') + (priceSource.startsWith('online') ? L('在线价格表 ', 'Online table ') + priceSource : L('内置价格表', 'Built-in table'));
     return seg('cost', icon('cost', look), parts, tipText);
   };
 
@@ -478,13 +530,28 @@
     const parts = [g.branch + (g.dirty ? '*' : '')];
     if (g.ahead || g.behind) parts.push((g.ahead ? '↑' + g.ahead : '') + (g.behind ? '↓' + g.behind : ''));
     if (g.added || g.deleted) parts.push(dim('+' + g.added + ' −' + g.deleted));
-    const tipText = 'Git 仓库：' + (path || g.branch) + (g.dirty ? '\n有未提交修改' : '\n工作区干净') +
-      (g.ahead || g.behind ? '\n领先 ' + g.ahead + ' · 落后 ' + g.behind + ' 个提交' : '') +
-      (g.added || g.deleted ? '\n相对 HEAD 变更：+' + g.added + ' −' + g.deleted + ' 行' : '');
+    const tipText = L('Git 仓库：', 'Git repo: ') + (path || g.branch) +
+      (g.dirty ? L('\n有未提交修改', '\nUncommitted changes') : L('\n工作区干净', '\nWorking tree clean')) +
+      (g.ahead || g.behind ? L('\n领先 ' + g.ahead + ' · 落后 ' + g.behind + ' 个提交', '\nAhead ' + g.ahead + ' · Behind ' + g.behind + ' commits') : '') +
+      (g.added || g.deleted ? L('\n相对 HEAD 变更：+' + g.added + ' −' + g.deleted + ' 行', '\nDiff vs HEAD: +' + g.added + ' −' + g.deleted + ' lines') : '');
     return seg('git', icon('git', look), parts, tipText);
   };
 
   const quotaOn = (sg) => (q) => (q.window === '5h' ? sg.quota_5h !== false : q.window === 'weekly' ? sg.quota_7d !== false : true);
+  const bankedTipFor = (bucketId) => {
+    const list = (data && Array.isArray(data.bankedResets)) ? data.bankedResets : [];
+    if (!list.length) return '';
+    const matched = bucketId
+      ? list.filter((r) => !Array.isArray(r.bucketIds) || !r.bucketIds.length || r.bucketIds.includes(bucketId))
+      : [];
+    if (!matched.length) return '';
+    const total = matched.reduce((s, r) => s + (Number(r.remainingCount) || 0), 0);
+    if (total <= 0) return '';
+    const soonest = matched.find((r) => r.expireMs)?.expireMs;
+    const expDate = soonest ? (new Date(soonest).getMonth() + 1) + '/' + new Date(soonest).getDate() : '';
+    const exp = expDate ? (isEn() ? ' (earliest exp ' + expDate + ')' : '（最近 ' + expDate + ' 到期）') : '';
+    return isEn() ? '\nBanked resets: ' + total + ' available' + exp : '\n储备重置：' + total + ' 次可用' + exp;
+  };
   const quotaSegs = (qs, look) => (qs || []).map((q) => {
     const key = q.used >= 0.9 ? 'crit' : q.used >= 0.7 ? 'warn' : 'quota';
     const parts = [meter(q.used, look), pct(q.used), fmtReset(q.resetMs)];
@@ -492,9 +559,11 @@
       parts.push(el('span', q.pace > 0 ? 'pace-hi' : 'pace-ok', (q.pace > 0 ? '↑' : '↓') + Math.round(Math.abs(q.pace) * 100) + '%'));
     }
     const label = q.window === '5h' ? '5h' : q.window === 'weekly' ? '7d' : q.window;
-    const tipText = (q.window === '5h' ? '5 小时额度' : '每周额度') + '已用 ' + (q.used * 100).toFixed(1) + '%' +
-      (q.resetMs ? '\n重置时间：' + new Date(q.resetMs).toLocaleString() : '') +
-      (q.pace != null ? '\n相对匀速进度：' + (q.pace > 0 ? '+' : '') + Math.round(q.pace * 100) + '%' : '');
+    const tipText = (q.window === '5h' ? L('5 小时额度', '5h quota') : L('每周额度', 'Weekly quota')) +
+      L('已用 ', ' used: ') + (q.used * 100).toFixed(1) + '%' +
+      (q.resetMs ? L('\n重置时间：', '\nResets at: ') + new Date(q.resetMs).toLocaleString() : '') +
+      (q.pace != null ? L('\n相对匀速进度：', '\nPace vs even: ') + (q.pace > 0 ? '+' : '') + Math.round(q.pace * 100) + '%' : '') +
+      bankedTipFor(q.bucketId);
     return seg(key, el('span', 'tag', label), parts, tipText);
   });
 
@@ -504,8 +573,8 @@
     const extra = [];
     if (a.ttftMs != null) extra.push('TTFT ' + (a.ttftMs / 1000).toFixed(1) + 's');
     if (a.tps != null) extra.push(Math.round(a.tps) + ' tok/s');
-    const tipText = '子代理：' + (a.subType || 'subagent') + (a.subRole ? ' · ' + a.subRole : '') +
-      '\nID：' + a.id + (extra.length ? '\n最近调用：' + extra.join(' · ') : '');
+    const tipText = L('子代理：', 'Subagent: ') + (a.subType || 'subagent') + (a.subRole ? ' · ' + a.subRole : '') +
+      '\nID: ' + a.id + (extra.length ? L('\n最近调用：', '\nLast call: ') + extra.join(' · ') : '');
     const s = seg('agent', icon('agent', look), [a.subType || 'subagent', role], tipText);
     if (treeChar) s.prepend(el('span', 'tree', treeChar));
     return s;
@@ -513,22 +582,24 @@
 
   const subCostSeg = (a, look) => {
     if (!(a.cost > 0)) return null;
-    return seg('cost', icon('cost', look), [fmtUsd(a.cost)], '该子代理累计折算花费：' + fmtUsdFine(a.cost) + '（' + (a.calls || 0) + ' 次调用）');
+    return seg('cost', icon('cost', look), [fmtUsd(a.cost)],
+      L('该子代理累计折算花费：' + fmtUsdFine(a.cost) + '（' + (a.calls || 0) + ' 次调用）',
+        'Subagent estimated cost: ' + fmtUsdFine(a.cost) + ' (' + (a.calls || 0) + ' calls)'));
   };
 
   const subStateSeg = (a, look) => {
-    const tl = Array.isArray(a.timeline) && a.timeline.length ? '\n\n最近步骤：\n' + a.timeline.join('\n') : '';
+    const tl = Array.isArray(a.timeline) && a.timeline.length ? L('\n\n最近步骤：\n', '\n\nRecent steps:\n') + a.timeline.join('\n') : '';
     if (a.running) {
       if (a.waiting) {
-        const tipText = '等待你批准' + (a.currentStep ? '：' + a.currentStep : '') + tl;
+        const tipText = L('等待你批准', 'Waiting for approval') + (a.currentStep ? L('：', ': ') + a.currentStep : '') + tl;
         const g = seg('warn', el('span', 'pulse'), ['waiting'], tipText);
         g.classList.add('sst');
         return g;
       }
       const t0 = a.startedMs || 0;
       const text = t0 ? fmtDur(Date.now() - t0) : 'running';
-      const tipText = (a.currentStep ? '当前步骤：' + a.currentStep : '正在运行') +
-        (t0 ? '\n已运行：' + fmtDur(Date.now() - t0) : '') + tl;
+      const tipText = (a.currentStep ? L('当前步骤：', 'Current step: ') + a.currentStep : L('正在运行', 'Running')) +
+        (t0 ? L('\n已运行：', '\nElapsed: ') + fmtDur(Date.now() - t0) : '') + tl;
       const g = seg('run', el('span', 'pulse'), [text], tipText);
       g.classList.add('sst');
       const tx = t0 ? g.querySelector('.tx') : null;
@@ -537,7 +608,7 @@
     }
     const dur = a.startedMs && a.endedMs && a.endedMs > a.startedMs ? fmtDur(a.endedMs - a.startedMs) : '';
     const pieces = [dur ? 'done ' + dur : 'done', a.stepTotal ? a.stepTotal + ' steps' : ''];
-    const tipText = '子代理已完成' + (dur ? '（用时 ' + dur + '）' : '') + tl;
+    const tipText = L('子代理已完成', 'Subagent done') + (dur ? L('（用时 ' + dur + '）', ' (took ' + dur + ')') : '') + tl;
     const g = seg('muted', icon('done', look), pieces, tipText);
     g.classList.add('sst');
     return g;
@@ -786,6 +857,8 @@ ${PAL_CSS}
 .${BAR} .k-timing{--kc:var(--k-timing)} .${BAR} .k-tokens{--kc:var(--k-tokens)} .${BAR} .k-quota{--kc:var(--k-quota)}
 .${BAR} .k-git{--kc:var(--k-git)} .${BAR} .k-agent{--kc:var(--k-agent)} .${BAR} .k-cost{--kc:var(--k-cost)} .${BAR} .k-warn{--kc:var(--k-warn)}
 .${BAR} .k-crit{--kc:var(--k-crit)} .${BAR} .k-run{--kc:var(--k-run)} .${BAR} .k-muted{--kc:var(--k-muted)}
+html[data-agy-hide-toolbar="1"] [data-testid="titlebar-extension-shortcut"][data-sidecar-id="agy-statusline/statusline"],
+html[data-agy-hide-toolbar="1"] [data-testid="titlebar-extension-shortcut"][data-sidecar-id$="/statusline"][data-sidecar-path="/"]{display:none!important}
 .${TIP}{position:fixed;z-index:2147483600;pointer-events:none;box-sizing:border-box;max-width:min(420px,calc(100vw - 16px));
  padding:.38rem .62rem .42rem;border:1px solid var(--sep);border-radius:8px;background:var(--p-bg);box-shadow:0 6px 20px rgba(0,0,0,.18);
  font-family:"Google Sans Code","JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,"PingFang SC",monospace;
@@ -823,6 +896,11 @@ ${PAL_CSS}
   const render = (force) => {
     if (!document.body) return;
     if (!style.isConnected) (document.head || document.documentElement).appendChild(style);
+    const hideToolbar = !!(data && data.opts && data.opts.toolbar_shortcut === false);
+    if (document.documentElement) {
+      if (hideToolbar) document.documentElement.setAttribute('data-agy-hide-toolbar', '1');
+      else document.documentElement.removeAttribute('data-agy-hide-toolbar');
+    }
     const dark = isDark();
     const enabled = !data || !data.opts || data.opts.enabled !== false;
     const look = normLook(data && data.opts && data.opts.look);
@@ -871,8 +949,12 @@ ${PAL_CSS}
     }, 1000);
   };
 
+  const PALETTE_DESC_EN = {
+    cometix: 'Default · deeper Catppuccin',
+    mono: 'Monochrome · alerts only',
+  };
   window.__agyBar = {
-    PALETTES: Object.entries(PALETTE_DEFS).map(([id, [name, desc]]) => ({ id, name, desc })),
+    PALETTES: Object.entries(PALETTE_DEFS).map(([id, [name, desc]]) => ({ id, name, desc, descEn: PALETTE_DESC_EN[id] || desc })),
     missExplain,
     update(payload) { data = payload; render(true); },
     destroy() {
@@ -881,6 +963,7 @@ ${PAL_CSS}
       unbindTipListeners();
       if (tip.el) tip.el.remove();
       document.querySelectorAll('.' + BAR).forEach((b) => b.remove());
+      if (document.documentElement) document.documentElement.removeAttribute('data-agy-hide-toolbar');
       style.remove();
       delete window.__agyBar;
     },

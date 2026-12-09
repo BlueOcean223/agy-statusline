@@ -66,11 +66,17 @@
     }
   }
 
+  // Listeners for `artifact-comment-removed`, which the host posts when a
+  // pending comment this sidecar added with an `id` is deleted or sent.
+  const artifactCommentRemovedListeners = new Set();
+
   // Listen for events sent by the parent window.
   // - `theme-change`: the host theme changed; apply the new CSS variables
   //   (colors, fonts) to the iframe's root element to keep the UI in sync.
   // - `workspace-change`: the active workspace changed; record it and notify
   //   subscribers.
+  // - `artifact-comment-removed`: a pending comment this sidecar added with an
+  //   `id` left the composer; notify subscribers with the `id`.
   window.addEventListener('message', (event) => {
     if (event.data?.type === 'theme-change') {
       const vars = event.data.payload.cssVariables;
@@ -92,6 +98,19 @@
       if (hasChanged) {
         for (const listener of workspaceListeners) {
           notifyWorkspaceListener(listener);
+        }
+      }
+    } else if (
+      event.data?.type === 'artifact-comment-removed' &&
+      event.source === window.parent
+    ) {
+      const id = event.data.payload?.id;
+      if (typeof id !== 'string') return;
+      for (const listener of [...artifactCommentRemovedListeners]) {
+        try {
+          listener(id);
+        } catch (err) {
+          console.error('artifact-comment-removed listener failed:', err);
         }
       }
     }
@@ -278,6 +297,71 @@
 
   if (window.parent && window.parent !== window) {
     const forwardedKeyIds = new Set();
+    let syncedHostKeybindings = null;
+
+    // Key descriptors match `e.key` so non-QWERTY layouts (e.g. Dvorak,
+    // Colemak) follow the layout's character mapping; physical-key bindings
+    // (e.g. macOS Option chords) match `e.code`. The host pre-expands shifted
+    // symbol and macOS Option fallback variants so this stays a direct check.
+    const matchesSyncedHostKeybinding = (e, kb) => {
+      if (!kb || typeof kb !== 'object') {
+        return false;
+      }
+      if (typeof kb.key === 'string' && kb.key) {
+        const eventKey = e.key === ' ' ? 'space' : e.key.toLowerCase();
+        if (eventKey !== kb.key) {
+          return false;
+        }
+      } else if (typeof kb.code === 'string' && kb.code) {
+        if (e.code !== kb.code) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+
+      if (kb.looseMatch) {
+        return (
+          (!kb.ctrl || Boolean(e.ctrlKey)) &&
+          (!kb.shift || Boolean(e.shiftKey)) &&
+          (!kb.alt || Boolean(e.altKey)) &&
+          (!kb.meta || Boolean(e.metaKey))
+        );
+      }
+
+      return (
+        Boolean(e.ctrlKey) === Boolean(kb.ctrl) &&
+        Boolean(e.shiftKey) === Boolean(kb.shift) &&
+        Boolean(e.altKey) === Boolean(kb.alt) &&
+        Boolean(e.metaKey) === Boolean(kb.meta)
+      );
+    };
+
+    const matchesAnySyncedHostKeybinding = (e) => {
+      if (!Array.isArray(syncedHostKeybindings)) {
+        return false;
+      }
+      for (let i = 0; i < syncedHostKeybindings.length; i++) {
+        if (matchesSyncedHostKeybinding(e, syncedHostKeybindings[i])) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    window.addEventListener('message', (event) => {
+      if (
+        event.source !== window.parent ||
+        event.data?.type !== 'host-keybindings-change'
+      ) {
+        return;
+      }
+      const payload = event.data.payload;
+      if (!payload || !Array.isArray(payload.keybindings)) {
+        return;
+      }
+      syncedHostKeybindings = payload.keybindings;
+    });
 
     const getKeyTrackingId = (e) =>
       e.code || (typeof e.key === 'string' ? e.key.toLowerCase() : '');
@@ -304,6 +388,9 @@
     window.addEventListener('keydown', (e) => {
       if (!shouldForwardKeyDown(e)) {
         return;
+      }
+      if (matchesAnySyncedHostKeybinding(e)) {
+        e.preventDefault();
       }
       const trackingId = getKeyTrackingId(e);
       if (trackingId) {
@@ -476,12 +563,36 @@
           payload
         }, '*');
       },
+      // Closes the conversation pane split beside this full-page plugin view.
+      // Fire-and-forget: the host ignores it from other views, and hosts
+      // without this feature ignore it. See sidecar.d.ts.
+      closeConversation() {
+        window.parent.postMessage({ type: 'close-conversation' }, '*');
+      },
       // Adds a pending comment on a document this sidecar renders, sent with
       // the user's next message. See sidecar.d.ts for the fields.
-      addArtifactComment({ uri, comment, selection, pageTitle, sidecarViewLink } = {}) {
+      addArtifactComment({ id, uri, comment, selection, pageTitle, sidecarViewLink, fallbackConversationId } = {}) {
         window.parent.postMessage({
           type: 'add-artifact-comment',
           payload: {
+            ...(id !== undefined ? { id } : {}),
+            uri,
+            comment,
+            selection,
+            pageTitle,
+            ...(sidecarViewLink !== undefined ? { sidecarViewLink } : {}),
+            ...(fallbackConversationId !== undefined ? { fallbackConversationId } : {})
+          }
+        }, '*');
+      },
+      // Replaces a pending comment this sidecar added with the same `id`. The
+      // host ignores it if that comment was already deleted or sent (and hosts
+      // that predate it ignore it entirely). See sidecar.d.ts for the fields.
+      replaceArtifactComment({ id, uri, comment, selection, pageTitle, sidecarViewLink } = {}) {
+        window.parent.postMessage({
+          type: 'replace-artifact-comment',
+          payload: {
+            id,
             uri,
             comment,
             selection,
@@ -489,6 +600,18 @@
             ...(sidecarViewLink !== undefined ? { sidecarViewLink } : {})
           }
         }, '*');
+      },
+      // Subscribes to the removal (deleted or sent) of pending comments this
+      // sidecar added with an `id`. The listener receives the `id`. Returns an
+      // unsubscribe function.
+      onArtifactCommentRemoved(listener) {
+        if (typeof listener !== 'function') {
+          return () => {};
+        }
+        artifactCommentRemovedListeners.add(listener);
+        return () => {
+          artifactCommentRemovedListeners.delete(listener);
+        };
       },
       // Updates the host auxiliary pane tab title for this sidecar view while
       // keeping the plugin's tab icon unchanged. Pass null or an empty string

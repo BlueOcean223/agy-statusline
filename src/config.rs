@@ -274,10 +274,14 @@ pub struct Config {
     pub bar_enabled: bool,
     /// Dynamically update the sidecar tab title (Antigravity 2.38+ `window.sidecar.ui.setTabTitle`).
     pub dynamic_tab_title: bool,
+    /// Show the Statusline quick-toggle icon in the top-right Antigravity titlebar (2.38+, hidden via CDP when false).
+    pub toolbar_shortcut: bool,
     pub bar_segments: BarSegments,
     pub bar_look: BarLook,
     /// Translate Antigravity's UI to Chinese (i18n/, from agy-zh-pack).
     pub ui_zh: bool,
+    /// Language for the statusline tooltips and side panel: `zh` | `en` | `auto` (follows `ui_zh`).
+    pub panel_lang: String,
     /// Behavior when Antigravity was launched without `--remote-debugging-port`: never | ask | auto.
     pub relaunch_mode: String,
     /// Periodically check GitHub Releases for new versions of agy-statusline.
@@ -334,9 +338,11 @@ impl Default for Config {
             include_subagents: true,
             bar_enabled: true,
             dynamic_tab_title: true,
+            toolbar_shortcut: true,
             bar_segments: BarSegments::default(),
             bar_look: BarLook::default(),
             ui_zh: false,
+            panel_lang: "zh".into(),
             relaunch_mode: "never".into(),
             online_updates: true,
             online_data_sync: true,
@@ -353,9 +359,11 @@ pub struct ConfigPatch {
     pub include_subagents: Option<bool>,
     pub bar_enabled: Option<bool>,
     pub dynamic_tab_title: Option<bool>,
+    pub toolbar_shortcut: Option<bool>,
     pub bar_segments: Option<BarSegments>,
     pub bar_look: Option<BarLook>,
     pub ui_zh: Option<bool>,
+    pub panel_lang: Option<String>,
     pub relaunch_mode: Option<String>,
     pub online_updates: Option<bool>,
     pub online_data_sync: Option<bool>,
@@ -366,6 +374,30 @@ fn sanitize_relaunch_mode(s: &str) -> String {
     match s {
         "ask" | "auto" | "never" => s.to_string(),
         _ => "never".to_string(),
+    }
+}
+
+fn sanitize_panel_lang(s: &str) -> String {
+    match s {
+        "zh" | "en" | "auto" => s.to_string(),
+        _ => "zh".to_string(),
+    }
+}
+
+impl Config {
+    /// Effective language (`"zh"` or `"en"`) for statusline tooltips and the side panel.
+    pub fn effective_panel_lang(&self) -> &'static str {
+        match self.panel_lang.as_str() {
+            "en" => "en",
+            "auto" => {
+                if self.ui_zh {
+                    "zh"
+                } else {
+                    "en"
+                }
+            }
+            _ => "zh",
+        }
     }
 }
 
@@ -846,6 +878,7 @@ pub fn load_config(plugin_data: &Path) -> Config {
     match read_file_keep(&path, |s| toml::from_str::<Config>(s)) {
         ReadFile::Ok(mut cfg) => {
             cfg.bar_look.sanitize();
+            cfg.panel_lang = sanitize_panel_lang(&cfg.panel_lang);
             cfg.relaunch_mode = sanitize_relaunch_mode(&cfg.relaunch_mode);
             if !cfg.costly_call_usd.is_finite() || cfg.costly_call_usd < 0.0 {
                 cfg.costly_call_usd = 0.50;
@@ -881,6 +914,9 @@ pub fn apply_config_patch(plugin_data: &Path, patch: ConfigPatch) -> Config {
     if let Some(v) = patch.dynamic_tab_title {
         cfg.dynamic_tab_title = v;
     }
+    if let Some(v) = patch.toolbar_shortcut {
+        cfg.toolbar_shortcut = v;
+    }
     if let Some(v) = patch.bar_segments {
         cfg.bar_segments = v;
     }
@@ -890,6 +926,9 @@ pub fn apply_config_patch(plugin_data: &Path, patch: ConfigPatch) -> Config {
     }
     if let Some(v) = patch.ui_zh {
         cfg.ui_zh = v;
+    }
+    if let Some(v) = patch.panel_lang {
+        cfg.panel_lang = sanitize_panel_lang(&v);
     }
     if let Some(v) = patch.relaunch_mode {
         cfg.relaunch_mode = sanitize_relaunch_mode(&v);
@@ -1058,5 +1097,27 @@ mod tests {
         assert!(!read_hide_account_info(&file));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_lang_sanitizes_and_resolves_auto() {
+        assert_eq!(sanitize_panel_lang("zh"), "zh");
+        assert_eq!(sanitize_panel_lang("en"), "en");
+        assert_eq!(sanitize_panel_lang("auto"), "auto");
+        assert_eq!(sanitize_panel_lang("fr"), "zh");
+
+        let mut cfg = Config::default();
+        assert_eq!(cfg.panel_lang, "zh");
+        assert_eq!(cfg.effective_panel_lang(), "zh");
+
+        cfg.panel_lang = "en".into();
+        assert_eq!(cfg.effective_panel_lang(), "en");
+
+        cfg.panel_lang = "auto".into();
+        cfg.ui_zh = false;
+        assert_eq!(cfg.effective_panel_lang(), "en");
+        cfg.ui_zh = true;
+        assert_eq!(cfg.effective_panel_lang(), "zh");
+        assert!(cfg.toolbar_shortcut);
     }
 }

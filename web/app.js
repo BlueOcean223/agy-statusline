@@ -35,6 +35,7 @@
   // Settings local UI state (persists across renders)
   let openTip = '';
   let diagOpen = false;
+  let curLang = 'zh';
 
   // Usage tab + standalone calendar heatmap state
   let usageSpan = 7; // 7 | 30 | 'all'
@@ -113,10 +114,54 @@
   });
 
   // ---------------------------------------------------------------- header controls & tabs
+  function effectiveLang(p = last) {
+    const c = activeConfig(p);
+    const raw = c.panel_lang || 'zh';
+    if (raw === 'en') return 'en';
+    if (raw === 'auto') return c.ui_zh ? 'zh' : 'en';
+    return 'zh';
+  }
+  const isEn = () => effectiveLang() === 'en';
+  const tr = (zh, en) => (isEn() ? en : zh);
+
+  function syncStaticLang() {
+    const en = isEn();
+    curLang = en ? 'en' : 'zh';
+    document.documentElement.lang = en ? 'en' : 'zh-CN';
+    if (convSelect) {
+      convSelect.title = en
+        ? 'Switch conversation (follows the active pane by default)'
+        : '切换查看的对话（默认自动跟随当前窗格对话）';
+    }
+    if (toggleStripBtn) {
+      toggleStripBtn.title = en ? 'Expand or collapse statusline preview' : '展开或收起顶部状态栏预览';
+      toggleStripBtn.textContent = en
+        ? (stripCollapsed ? 'Preview ▸' : 'Preview ▾')
+        : (stripCollapsed ? '预览 ▸' : '预览 ▾');
+    }
+    const tabLabels = en
+      ? { overview: 'Overview', turns: 'Turns', usage: 'Usage', theme: 'Theme', settings: 'Settings' }
+      : { overview: '概览', turns: '调用', usage: '用量', theme: '外观', settings: '设置' };
+    for (const btn of document.querySelectorAll('.tab')) {
+      const lbl = tabLabels[btn.dataset.tab];
+      if (!lbl) continue;
+      if (btn.firstChild && btn.firstChild.nodeType === 3) {
+        btn.firstChild.nodeValue = lbl + (btn.childNodes.length > 1 ? ' ' : '');
+      } else if (btn.childNodes.length === 0) {
+        btn.textContent = lbl;
+      }
+    }
+    if (updateDot) updateDot.title = en ? 'Update available' : '有新版本可用';
+  }
+
   function setStripCollapsed(collapsed) {
     stripCollapsed = !!collapsed;
     stripBox?.classList.toggle('hidden', stripCollapsed);
-    if (toggleStripBtn) toggleStripBtn.textContent = stripCollapsed ? '预览 ▸' : '预览 ▾';
+    if (toggleStripBtn) {
+      toggleStripBtn.textContent = isEn()
+        ? (stripCollapsed ? 'Preview ▸' : 'Preview ▾')
+        : (stripCollapsed ? '预览 ▸' : '预览 ▾');
+    }
   }
   toggleStripBtn?.addEventListener('click', () => setStripCollapsed(!stripCollapsed));
 
@@ -214,12 +259,12 @@
     return d ? `${d}d ${Math.floor((sec % 86400) / 3600)}h` : fmtDur(sec);
   }
   function fmtAgo(ms) {
-    if (!ms) return '尚未';
+    if (!ms) return tr('尚未', 'never');
     const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-    if (sec < 60) return `${sec} 秒前`;
-    if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
-    if (sec < 86400) return `${Math.floor(sec / 3600)} 小时前`;
-    return `${Math.floor(sec / 86400)} 天前`;
+    if (sec < 60) return tr(`${sec} 秒前`, `${sec}s ago`);
+    if (sec < 3600) return tr(`${Math.floor(sec / 60)} 分钟前`, `${Math.floor(sec / 60)}m ago`);
+    if (sec < 86400) return tr(`${Math.floor(sec / 3600)} 小时前`, `${Math.floor(sec / 3600)}h ago`);
+    return tr(`${Math.floor(sec / 86400)} 天前`, `${Math.floor(sec / 86400)}d ago`);
   }
   function ringSvg(percent, colorCss) {
     const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
@@ -255,24 +300,29 @@
   const kv = (k, v) => `<div class="kv-row"><span class="kv-k">${k}</span><span class="kv-v">${v}</span></div>`;
 
   const MISS_CAUSE = {
-    user: ['your pause', '你隔了 1 分钟以上才发下一条消息'],
-    turn: ['agent pause', '一轮中间停了 1 分钟以上（长命令、等你批准、等子代理）'],
-    wait: ['pause', '隔了 1 分钟以上才发下一次请求（agy CLI）'],
-    compact: ['compaction', '上下文刚被压缩或截短'],
-    model: ['model switch', '换了模型（新模型的缓存是空的）'],
-    other: ['other', '间隔不到 1 分钟也没命中（服务端缓存未接上或前缀变化）'],
+    user: ['your pause', '你隔了 1 分钟以上才发下一条消息', 'Idle over 1 minute before your next message'],
+    turn: ['agent pause', '一轮中间停了 1 分钟以上（长命令、等你批准、等子代理）', 'Paused over 1 minute mid-turn (long command, approval, or subagent)'],
+    wait: ['pause', '隔了 1 分钟以上才发下一次请求（agy CLI）', 'Waited over 1 minute before next request (agy CLI)'],
+    compact: ['compaction', '上下文刚被压缩或截短', 'Context was just compacted or truncated'],
+    model: ['model switch', '换了模型（新模型的缓存是空的）', 'Switched model (cold cache on new model)'],
+    other: ['other', '间隔不到 1 分钟也没命中（服务端缓存未接上或前缀变化）', 'Missed within 1 minute (server cache eviction or prefix change)'],
   };
+  const missCauseDesc = (k) => (isEn() ? MISS_CAUSE[k]?.[2] : MISS_CAUSE[k]?.[1]) || k;
   const MISS_ORDER = ['user', 'turn', 'wait', 'compact', 'model', 'other'];
   function missNote(m) {
     if (!m) return '';
     // The status bar's wording (web/bar.js, loaded first); the panel and the bar explain a miss alike.
-    const why = window.__agyBar?.missExplain(m) || MISS_CAUSE[m.cause]?.[1] || m.cause;
-    return `缓存未命中：约 ${Number(m.tok || 0).toLocaleString()} token 未走缓存，多花约 ${fmtUsd(m.usd)}\n原因：${why}`;
+    const lang = effectiveLang();
+    const why = window.__agyBar?.missExplain(m, lang) || missCauseDesc(m.cause);
+    return isEn()
+      ? `Cache miss: ~${Number(m.tok || 0).toLocaleString()} uncached tokens, +${fmtUsd(m.usd)} extra\nCause: ${why}`
+      : `缓存未命中：约 ${Number(m.tok || 0).toLocaleString()} token 未走缓存，多花约 ${fmtUsd(m.usd)}\n原因：${why}`;
   }
   function formatResetTip(resets) {
     if (!Array.isArray(resets) || !resets.length) return '';
-    return resets.map((r) =>
-      `↺ 提前重置（${r.name || r.bucketId}）：${mdHm(r.atMs)} 重置前已用 ${(r.fromUsed * 100).toFixed(1)}%，原定 ${mdHm(r.wasResetMs)} 重置`
+    return resets.map((r) => isEn()
+      ? `↺ Early reset (${r.name || r.bucketId}): ${mdHm(r.atMs)}, was ${(r.fromUsed * 100).toFixed(1)}% used, planned ${mdHm(r.wasResetMs)}`
+      : `↺ 提前重置（${r.name || r.bucketId}）：${mdHm(r.atMs)} 重置前已用 ${(r.fromUsed * 100).toFixed(1)}%，原定 ${mdHm(r.wasResetMs)} 重置`
     ).join('\n');
   }
 
@@ -321,26 +371,48 @@
     return draft ? { ...base, ...draft } : base;
   }
 
+  function syncHeaderDynamic(p) {
+    if (!p) return;
+    const recents = p.recent || [];
+    const hostEntry = hostConvId ? recents.find((c) => c.id === hostConvId) : recents[0];
+    const autoLabel = (hostConvId ? tr('当前窗格 · ', 'Active pane · ') : tr('自动 · ', 'Auto · ')) + (hostEntry?.title || recents[0]?.title || '');
+    convSelect.innerHTML = `<option value="${esc(hostConvId)}" ${selectedConvId === hostConvId ? 'selected' : ''}>${esc(autoLabel)}</option>` +
+      recents.filter((c) => c.id !== hostConvId).map((c) =>
+        `<option value="${esc(c.id)}" ${c.id === selectedConvId ? 'selected' : ''}>${esc(c.title)}</option>`).join('');
+    if (!panelConnErr) {
+      const running = !!barView(p).main.running;
+      livePill.classList.toggle('running', running);
+      liveLabel.textContent = p.activity || (running ? tr('运行中', 'Running') : tr('空闲', 'Idle'));
+    }
+  }
+
   function scheduleSave(patch) {
+    const prevLang = curLang;
     draft = { ...(draft || {}), ...patch };
+    const nextLang = effectiveLang();
+    const langChanged = nextLang !== prevLang;
+    if (langChanged) syncStaticLang();
     if (last) {
       renderStrip(last);
       syncTabTitle(last);
-      if (activeTab === 'theme') renderTheme(last, true);
+      if (langChanged) {
+        syncHeaderDynamic(last);
+        renderPanels(last, true);
+      } else if (activeTab === 'theme') renderTheme(last, true);
     }
-    setSaveState('保存中…');
+    setSaveState(tr('保存中…', 'Saving…'));
     clearTimeout(saveTimer);
     saveTimer = setTimeout(async () => {
       const sent = draft;
       try {
         const res = await postJson('/api/config', sent);
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        setSaveState('已保存 ✓', false, true);
+        setSaveState(tr('已保存 ✓', 'Saved ✓'), false, true);
         if (draft === sent) draft = null;
         lastJson = '';
         await poll();
       } catch (e) {
-        setSaveState('保存失败：' + e.message, true, false);
+        setSaveState(tr('保存失败：', 'Save failed: ') + e.message, true, false);
       }
     }, 350);
   }
@@ -382,12 +454,12 @@
     const c = activeConfig(p);
     if (c.bar_enabled === false) {
       stripEl.classList.remove('agy-statusline-bar');
-      stripEl.innerHTML = '<div class="strip-off">状态栏已关闭</div>';
+      stripEl.innerHTML = `<div class="strip-off">${tr('状态栏已关闭', 'Statusline disabled')}</div>`;
       return;
     }
     const bar = {
       ...p.bar,
-      opts: { ...(p.bar.opts || {}), enabled: true, seg: c.bar_segments || {}, look: c.bar_look || {} },
+      opts: { ...(p.bar.opts || {}), enabled: true, seg: c.bar_segments || {}, look: c.bar_look || {}, lang: effectiveLang(p) },
     };
     window.__agyBar.renderInto(stripEl, bar, p.id, isDarkTheme(), c.bar_look || null, null);
   }
@@ -399,47 +471,55 @@
       const capParts = [];
       if (f.capUsd) capParts.push(`$${Number(f.capUsd).toLocaleString('en-US')}`);
       if (f.capTokens) capParts.push(`${fmtTok(f.capTokens)} tok`);
-      const capQual = f.capExact ? '按周期起点' : '按整日估算';
-      const capStr = capParts.length ? `cap ≈ ${capParts.join(' / ')} (${capQual})` : 'cap 样本收集中';
+      const capQual = f.capExact ? tr('按周期起点', 'exact cycle start') : tr('按整日估算', 'full-day est.');
+      const capStr = capParts.length ? `cap ≈ ${capParts.join(' / ')} (${capQual})` : tr('cap 样本收集中', 'collecting cap samples');
       const use24 = f.proj24h != null;
       const proj = use24 ? f.proj24h : f.projWeek;
       const fullAt = use24 ? f.fullAt24h : f.fullAtWeek;
       const estStr = fullAt
-        ? `预计耗尽 ${mdHm(fullAt)}`
+        ? tr(`预计耗尽 ${mdHm(fullAt)}`, `est. empty ${mdHm(fullAt)}`)
         : proj != null
-          ? `预计重置时约 ${Math.round(proj * 100)}%`
+          ? tr(`预计重置时约 ${Math.round(proj * 100)}%`, `est. ${Math.round(proj * 100)}% at reset`)
           : '—';
-      const basis = use24 ? `按近 ${Math.round(f.spanH)}h 速度` : `按本周均速（已过 ${Math.round(f.elapsedH)}h）`;
+      const basis = use24
+        ? tr(`按近 ${Math.round(f.spanH)}h 速度`, `based on last ${Math.round(f.spanH)}h`)
+        : tr(`按本周均速（已过 ${Math.round(f.elapsedH)}h）`, `week avg (${Math.round(f.elapsedH)}h elapsed)`);
       const earlyBadge = f.earlyReset
-        ? `<span class="reset-tag" title="本周期始于提前重置：重置前已用 ${(f.earlyReset.fromUsed * 100).toFixed(1)}%，原定 ${mdHm(f.earlyReset.wasResetMs)} 重置">↺ 提前重置</span>`
+        ? `<span class="reset-tag" title="${esc(tr(
+            `本周期始于提前重置：重置前已用 ${(f.earlyReset.fromUsed * 100).toFixed(1)}%，原定 ${mdHm(f.earlyReset.wasResetMs)} 重置`,
+            `Cycle started from an early reset: was ${(f.earlyReset.fromUsed * 100).toFixed(1)}% used, planned ${mdHm(f.earlyReset.wasResetMs)}`
+          ))}">↺ ${tr('提前重置', 'early reset')}</span>`
         : '';
       const usedPct = Math.max(0, Math.min(100, Math.round((Number(f.used) || 0) * 100)));
       const estColor = fullAt ? 'var(--warning)' : 'var(--k-quota)';
       const barColor = fullAt ? 'var(--warning)' : 'var(--k-quota)';
       const pastHtml = !compact && Array.isArray(f.pastCycles) && f.pastCycles.length
-        ? `<div class="past-cycles">历史周期：${f.pastCycles.map((c) => {
+        ? `<div class="past-cycles">${tr('历史周期：', 'Past cycles: ')}${f.pastCycles.map((c) => {
             const range = `${md(c.startMs)}~${md(c.endMs)}`;
             const cap = c.capUsd ? `cap≈$${Number(c.capUsd).toLocaleString('en-US')}` : fmtUsd(c.usd);
             return `${range}${c.early ? '↺' : ''} ${cap} (${Math.round(c.used * 100)}%)`;
           }).join(' · ')}</div>`
         : '';
-      const tip = `本周期（${f.startMs ? mdHm(f.startMs) : '—'} 起）本机已计 ${fmtUsd(f.cycleUsd)} / ${fmtTok(f.cycleTokens)} tok；多设备共享时估值会有偏差`;
+      const tip = tr(
+        `本周期（${f.startMs ? mdHm(f.startMs) : '—'} 起）本机已计 ${fmtUsd(f.cycleUsd)} / ${fmtTok(f.cycleTokens)} tok；多设备共享时估值会有偏差`,
+        `This cycle (since ${f.startMs ? mdHm(f.startMs) : '—'}): ${fmtUsd(f.cycleUsd)} / ${fmtTok(f.cycleTokens)} tok on this machine; shared accounts may vary`
+      );
       if (compact) {
         return `<div class="forecast-sub" title="${esc(tip)}">
           <div class="forecast-sub-head">
             <span style="color:${estColor}">${esc(f.label)} · ${estStr}${earlyBadge}</span>
-            <span class="tonal-tag ${fullAt ? 'warn' : 'pri'}">${capParts.length ? 'cap ≈ ' + capParts.join(' / ') : '样本收集中'}</span>
+            <span class="tonal-tag ${fullAt ? 'warn' : 'pri'}">${capParts.length ? 'cap ≈ ' + capParts.join(' / ') : tr('样本收集中', 'collecting')}</span>
           </div>
-          <div class="forecast-sub-meta">已用 ${usedPct}% · 本周期已计 ${fmtUsd(f.cycleUsd)} · 重置 ${f.resetMs ? mdHm(f.resetMs) : '—'} · ${basis}</div>
+          <div class="forecast-sub-meta">${tr(`已用 ${usedPct}% · 本周期已计 ${fmtUsd(f.cycleUsd)} · 重置 ${f.resetMs ? mdHm(f.resetMs) : '—'}`, `${usedPct}% used · ${fmtUsd(f.cycleUsd)} this cycle · resets ${f.resetMs ? mdHm(f.resetMs) : '—'}`)} · ${basis}</div>
         </div>`;
       }
       return `<div class="forecast-sub" title="${esc(tip)}">
         <div class="forecast-sub-head">
-          <span style="color:var(--k-quota)">${esc(f.label)} 每周额度 · ${usedPct}% used${earlyBadge}</span>
+          <span style="color:var(--k-quota)">${esc(f.label)} ${tr('每周额度', 'weekly')} · ${usedPct}% used${earlyBadge}</span>
           <span style="color:${fullAt ? 'var(--warning)' : 'var(--fg)'}">${estStr}</span>
         </div>
         <div class="q-track" style="margin:3px 0"><i style="width:${usedPct}%;background:${barColor}"></i></div>
-        <div class="forecast-sub-meta">${capStr} · 重置 ${f.resetMs ? mdHm(f.resetMs) : '—'} · ${basis}</div>
+        <div class="forecast-sub-meta">${capStr} · ${tr('重置', 'resets')} ${f.resetMs ? mdHm(f.resetMs) : '—'} · ${basis}</div>
         ${pastHtml}
       </div>`;
     }).join('');
@@ -451,17 +531,21 @@
   const barView = (p) => p.bar?.views?.[p.id] || { main: {}, quota: [] };
 
   const CTX_BD_META = {
-    tools: ['内置工具', 'var(--k-model)'],
-    mcp: ['MCP 工具', 'var(--k-quota)'],
-    system: ['系统提示词', 'var(--k-cache)'],
-    rules: ['规则', 'var(--k-cost)'],
-    skills: ['技能', 'var(--k-git)'],
-    subagents: ['子代理', 'var(--k-agent)'],
-    plugins: ['插件', 'var(--k-timing)'],
-    workflows: ['工作流', 'var(--k-tokens)'],
-    flows: ['流程', 'var(--k-tokens)'],
-    chat: ['对话历史', 'var(--k-context)'],
-    other: ['其他', 'var(--fg-muted)'],
+    tools: ['内置工具', 'Built-in tools', 'var(--k-model)'],
+    mcp: ['MCP 工具', 'MCP tools', 'var(--k-quota)'],
+    system: ['系统提示词', 'System prompt', 'var(--k-cache)'],
+    rules: ['规则', 'Rules', 'var(--k-cost)'],
+    skills: ['技能', 'Skills', 'var(--k-git)'],
+    subagents: ['子代理', 'Subagents', 'var(--k-agent)'],
+    plugins: ['插件', 'Plugins', 'var(--k-timing)'],
+    workflows: ['工作流', 'Workflows', 'var(--k-tokens)'],
+    flows: ['流程', 'Flows', 'var(--k-tokens)'],
+    chat: ['对话历史', 'Conversation', 'var(--k-context)'],
+    other: ['其他', 'Other', 'var(--fg-muted)'],
+  };
+  const ctxBdMeta = (kind) => {
+    const row = CTX_BD_META[kind];
+    return row ? [isEn() ? row[1] : row[0], row[2]] : [kind, 'var(--fg-muted)'];
   };
 
   // ---------------------------------------------------------------- Overview tab
@@ -484,24 +568,24 @@
 
     // Checkpoint viewer button & expandable summary box
     const ckptBtn = compactions > 0
-      ? `<button type="button" class="pill-btn sm" id="btn-view-ckpt">${ckptOpenConvId === p.id ? '收起摘要' : `压缩 ${compactions}×`}</button>`
-      : `<span style="color:var(--fg-faint)">压缩 0×</span>`;
+      ? `<button type="button" class="pill-btn sm" id="btn-view-ckpt">${ckptOpenConvId === p.id ? tr('收起摘要', 'Hide summary') : tr(`压缩 ${compactions}×`, `Compact ${compactions}×`)}</button>`
+      : `<span style="color:var(--fg-faint)">${tr('压缩 0×', 'Compact 0×')}</span>`;
     let ckptBoxHtml = '';
     if (ckptOpenConvId === p.id) {
       if (ckptLoading) {
-        ckptBoxHtml = '<div class="ckpt-box"><div class="ckpt-meta">读取压缩摘要中…</div></div>';
+        ckptBoxHtml = `<div class="ckpt-box"><div class="ckpt-meta">${tr('读取压缩摘要中…', 'Loading compaction summary…')}</div></div>`;
       } else if (ckptData?.err) {
-        ckptBoxHtml = `<div class="ckpt-box"><div class="ckpt-head"><span>上下文压缩查看器</span><button type="button" class="pill-btn sm" id="btn-close-ckpt">收起</button></div><div class="ckpt-meta">${esc(ckptData.err)}</div></div>`;
+        ckptBoxHtml = `<div class="ckpt-box"><div class="ckpt-head"><span>${tr('上下文压缩查看器', 'Compaction Summary Viewer')}</span><button type="button" class="pill-btn sm" id="btn-close-ckpt">${tr('收起', 'Close')}</button></div><div class="ckpt-meta">${esc(ckptData.err)}</div></div>`;
       } else if (ckptData) {
         const atStr = ckptData.at ? mdHm(ckptData.at) : '—';
         ckptBoxHtml = `
           <div class="ckpt-box">
             <div class="ckpt-head">
-              <span>最近一次压缩摘要（共 ${ckptData.n} 次 · #${ckptData.step} · ${atStr}）</span>
-              <button type="button" class="pill-btn sm" id="btn-close-ckpt">收起</button>
+              <span>${tr(`最近一次压缩摘要（共 ${ckptData.n} 次 · #${ckptData.step} · ${atStr}）`, `Latest compaction (${ckptData.n} total · #${ckptData.step} · ${atStr})`)}</span>
+              <button type="button" class="pill-btn sm" id="btn-close-ckpt">${tr('收起', 'Close')}</button>
             </div>
-            <div class="ckpt-meta">截断前用户请求 ${ckptData.requests} 条 · Artifacts ${ckptData.artifacts} 个 · ${esc(ckptData.log || '')}</div>
-            <pre class="ckpt-summary">${esc(ckptData.summary || '（日志中未找到 <summary> 区块）')}</pre>
+            <div class="ckpt-meta">${tr(`截断前用户请求 ${ckptData.requests} 条 · Artifacts ${ckptData.artifacts} 个`, `${ckptData.requests} requests before trim · ${ckptData.artifacts} artifacts`)} · ${esc(ckptData.log || '')}</div>
+            <pre class="ckpt-summary">${esc(ckptData.summary || tr('（日志中未找到 <summary> 区块）', '(No <summary> block found in transcript)'))}</pre>
           </div>`;
       }
     }
@@ -509,25 +593,26 @@
     // Token distribution bar segments
     const totTok = Math.max(1, Number(t.total) || 0);
     const segBarParts = [
-      [t.cache, 'var(--k-cache)', `缓存读取 ${fmtTok(t.cache)}`],
-      [t.fresh, 'var(--k-model)', `未缓存输入 ${fmtTok(t.fresh)}`],
-      [t.cacheWrite, 'var(--k-quota)', `缓存写入 ${fmtTok(t.cacheWrite)}`],
-      [t.out, 'var(--k-cost)', `模型输出 ${fmtTok(t.out)}`],
-    ].filter(([v]) => v > 0);
+      [t.cache, 'var(--k-cache)', `${tr('缓存读取', 'Cache read')} ${fmtTok(t.cache)}`],
+      [t.fresh, 'var(--k-model)', `${tr('未缓存输入', 'Fresh input')} ${fmtTok(t.fresh)}`],
+      [t.cacheWrite, 'var(--k-quota)', `${tr('缓存写入', 'Cache write')} ${fmtTok(t.cacheWrite)}`],
+      [t.out, 'var(--k-cost)', `${tr('模型输出', 'Output')} ${fmtTok(t.out)}`],
+    ].filter(([val]) => val > 0);
     const splitBarHtml = t.total > 0
-      ? `<div class="split-bar">${segBarParts.map(([v, col, tip]) =>
-          `<span style="width:${((v / totTok) * 100).toFixed(2)}%;background:${col}" title="${esc(tip)}"></span>`
+      ? `<div class="split-bar">${segBarParts.map(([val, col, tip]) =>
+          `<span style="width:${((val / totTok) * 100).toFixed(2)}%;background:${col}" title="${esc(tip)}"></span>`
         ).join('')}</div>`
       : '';
 
     const ms = cache.missSummary || { count: cache.misses || 0, usd: 0, by: {} };
     const missPillsHtml = ms.count > 0
       ? `<div class="miss-pills">
-          <span class="miss-chip">缓存未命中 ${ms.count}× · +${fmtUsd(ms.usd)}</span>
+          <span class="miss-chip">${tr(`缓存未命中 ${ms.count}× · +${fmtUsd(ms.usd)}`, `Cache misses ${ms.count}× · +${fmtUsd(ms.usd)}`)}</span>
           ${MISS_ORDER.filter((k) => ms.by && ms.by[k]).map((k) => {
             const b = ms.by[k];
-            const [shortLbl, desc] = MISS_CAUSE[k] || [k, k];
-            return `<span class="tonal-tag" title="${esc(desc)}：${b.count} 次，多花约 ${fmtUsd(b.usd)}">${esc(shortLbl)} ${b.count}× ${fmtUsd(b.usd)}</span>`;
+            const shortLbl = MISS_CAUSE[k]?.[0] || k;
+            const desc = missCauseDesc(k);
+            return `<span class="tonal-tag" title="${esc(tr(`${desc}：${b.count} 次，多花约 ${fmtUsd(b.usd)}`, `${desc}: ${b.count}x, ~${fmtUsd(b.usd)} extra`))}">${esc(shortLbl)} ${b.count}× ${fmtUsd(b.usd)}</span>`;
           }).join('')}
         </div>`
       : '';
@@ -535,14 +620,14 @@
     const today = p.bar?.today || 0;
     const todayCli = p.bar?.todayCli || 0;
     const todayVal = todayCli > 0
-      ? `<b>${fmtUsd(today)}</b> <span style="color:var(--fg-muted);font-size:10.5px">(含 CLI ${fmtUsd(todayCli)})</span>`
+      ? `<b>${fmtUsd(today)}</b> <span style="color:var(--fg-muted);font-size:10.5px">(${tr('含 CLI', 'incl. CLI')} ${fmtUsd(todayCli)})</span>`
       : `<b>${fmtUsd(today)}</b>`;
 
-    // Quota windows (dual track: used + elapsed) + embedded weekly forecasts
+    // Quota windows (dual track: used + elapsed) + AI Credits + Banked Resets + embedded weekly forecasts
     const quotaRows = (v.quota || []).map((q) => {
-      const label = q.window === '5h' ? '5 小时窗口' : q.window === 'weekly' ? '每周窗口' : q.window;
+      const label = q.window === '5h' ? tr('5 小时窗口', '5-hour window') : q.window === 'weekly' ? tr('每周窗口', 'Weekly window') : q.window;
       const pacePill = q.pace == null || Math.abs(q.pace) < 0.01
-        ? '<span class="tonal-tag" style="padding:1px 6px;font-size:10px">平稳</span>'
+        ? `<span class="tonal-tag" style="padding:1px 6px;font-size:10px">${tr('平稳', 'Even')}</span>`
         : q.pace > 0
           ? `<span class="tonal-tag warn" style="padding:1px 6px;font-size:10px">↑${Math.round(q.pace * 100)}%</span>`
           : `<span class="tonal-tag ok" style="padding:1px 6px;font-size:10px">↓${Math.round(-q.pace * 100)}%</span>`;
@@ -552,7 +637,7 @@
             <span class="q-head-name">${esc(label)}</span>
             <span class="q-head-val">
               <b>${pct(q.used, 0)}</b>
-              <span style="color:var(--fg-muted)">${q.resetMs ? fmtLeft(q.resetMs) + ' 后重置' : '—'}</span>
+              <span style="color:var(--fg-muted)">${q.resetMs ? tr(fmtLeft(q.resetMs) + ' 后重置', 'resets in ' + fmtLeft(q.resetMs)) : '—'}</span>
               ${pacePill}
             </span>
           </div>
@@ -561,12 +646,69 @@
         </div>`;
     }).join('');
 
+    const acctLive = p.account || usageData?.account || heatmapData?.account;
+    const aiCredits = acctLive?.aiCredits;
+    const aiCreditsMin = acctLive?.aiCreditsMin;
+    const creditsHtml = aiCredits != null ? (() => {
+      const low = aiCredits <= 0 || (aiCreditsMin != null && aiCredits < aiCreditsMin);
+      const badgeCls = low ? 'warn' : 'ok';
+      const badgeTxt = aiCredits <= 0
+        ? tr('已用尽', 'Empty')
+        : (aiCreditsMin != null && aiCredits < aiCreditsMin)
+          ? tr(`低于起用阈值 (${aiCreditsMin})`, `Below min (${aiCreditsMin})`)
+          : tr('可用', 'Available');
+      return `
+        <div class="banked-box">
+          <div class="banked-head">
+            <span>AI Credits · ${Number(aiCredits).toLocaleString('en-US')}</span>
+            <span class="tonal-tag ${badgeCls}" style="padding:1px 6px;font-size:10px">${badgeTxt}</span>
+          </div>
+          <div class="banked-hint">${tr('超出模型配额后自动使用（可在 Antigravity「设置 → 模型」中开关）', 'Used after model quota is exhausted (toggle in Settings → Models)')}</div>
+        </div>`;
+    })() : '';
+
+    const bankedList = Array.isArray(p.bar?.bankedResets) ? p.bar.bankedResets.filter((r) => (r.remainingCount || 0) > 0) : [];
+    const bankedTotal = bankedList.reduce((s, r) => s + (Number(r.remainingCount) || 0), 0);
+    const bankedHtml = bankedTotal > 0 ? (() => {
+      const anyClaimable = bankedList.some((r) => r.claimable);
+      const reason = !anyClaimable ? bankedList[0]?.ineligibleReason : null;
+      const badgeCls = anyClaimable ? 'ok' : '';
+      const badgeTxt = anyClaimable
+        ? tr('可立即使用', 'Claimable')
+        : reason === 'usage_below_threshold'
+          ? tr('满额无需使用', 'Already at 100%')
+          : reason === 'plan_manager_only'
+            ? tr('仅家庭组管理员可用', 'Plan manager only')
+            : tr('暂不可用', 'Unavailable');
+      const rows = bankedList.map((r) => {
+        let expHtml = '';
+        if (r.expireMs) {
+          const d = new Date(r.expireMs);
+          const daysLeft = Math.max(0, Math.ceil((r.expireMs - Date.now()) / 86400e3));
+          const soon = r.expireMs > Date.now() && (r.expireMs - Date.now()) <= 172800e3;
+          const dateTxt = `${d.getMonth() + 1}/${d.getDate()}`;
+          expHtml = `<span class="${soon ? 'banked-soon' : ''}">${tr(`${dateTxt} 到期（剩 ${daysLeft} 天）`, `Expires ${dateTxt} (${daysLeft}d left)`)}</span>`;
+        }
+        const cntTxt = r.remainingCount > 1 ? ` ×${r.remainingCount}` : '';
+        return `<div class="banked-row"><span>${esc(r.label || tr('Gemini 额度重置', 'Gemini quota reset'))}${cntTxt}</span>${expHtml}</div>`;
+      }).join('');
+      return `
+        <div class="banked-box">
+          <div class="banked-head">
+            <span>${tr(`储备重置 · ${bankedTotal} 次可用`, `Banked Resets · ${bankedTotal} available`)}</span>
+            <span class="tonal-tag ${badgeCls}" style="padding:1px 6px;font-size:10px">${badgeTxt}</span>
+          </div>
+          ${rows}
+          <div class="banked-hint">${tr('可在 Antigravity「设置 → 模型」中兑换，将 Gemini 额度恢复至 100%', 'Redeem in Antigravity Settings → Models to refill Gemini limits to 100%')}</div>
+        </div>`;
+    })() : '';
+
     const forecasts = (usageData || heatmapData)?.forecasts || [];
     const ovForecastHtml = forecasts.length
       ? `<div class="forecast-stack">
           ${renderForecastSubcards(forecasts, true)}
           <div style="display:flex;justify-content:flex-end">
-            <button type="button" class="pill-btn sm" id="btn-ov-go-usage">查看完整周期与用量 →</button>
+            <button type="button" class="pill-btn sm" id="btn-ov-go-usage">${tr('查看完整周期与用量 →', 'Full cycles & usage →')}</button>
           </div>
         </div>`
       : '';
@@ -580,14 +722,14 @@
       (!s.parent || s.parent === hostConvId)
     );
     const subOpenTip = (s, nativeOk) => {
-      if (nativeOk) return '在侧边栏以 Antigravity 原生子代理标签页打开';
-      if (hostConvId && p.id !== hostConvId) return '仅当前对话窗格支持以原生标签页打开；点击在面板内查看该子代理统计';
-      if (s.inLs === false) return '该历史子代理未加载到当前会话列表，无法打开原生标签页；点击在面板内查看统计';
-      if (s.parent && s.parent !== hostConvId) return '嵌套子代理暂不支持原生标签页直达；点击在面板内查看统计';
-      return '在面板内查看该子代理统计';
+      if (nativeOk) return tr('在侧边栏以 Antigravity 原生子代理标签页打开', 'Open in Antigravity native subagent tab');
+      if (hostConvId && p.id !== hostConvId) return tr('仅当前对话窗格支持以原生标签页打开；点击在面板内查看该子代理统计', 'Native tabs only work for the active pane; click to inspect here');
+      if (s.inLs === false) return tr('该历史子代理未加载到当前会话列表，无法打开原生标签页；点击在面板内查看统计', 'Historical subagent not loaded in language_server; click to inspect here');
+      if (s.parent && s.parent !== hostConvId) return tr('嵌套子代理暂不支持原生标签页直达；点击在面板内查看统计', 'Nested subagent; click to inspect here');
+      return tr('在面板内查看该子代理统计', 'Inspect subagent stats in panel');
     };
     const subagentsSection = subs.length ? `
-      <div class="sec-title"><span>子代理 (${subs.length})</span><span class="sec-meta">${fmtUsd(p.subCost)}</span></div>
+      <div class="sec-title"><span>${tr('子代理', 'Subagents')} (${subs.length})</span><span class="sec-meta">${fmtUsd(p.subCost)}</span></div>
       <div class="surface">
         ${subs.map((s) => {
           const nativeOk = canOpenSubagentTab(s);
@@ -601,21 +743,23 @@
               </div>
               <div class="item-sub" style="font-family:var(--mono)">${esc(s.model || '—')} · ${fmtTok(s.tokens)} tok · ${fmtUsd(s.cost)}</div>
             </div>
-            <button type="button" class="pill-btn sm btn-open-conv" data-conv="${esc(s.id)}" data-open-mode="${nativeOk ? 'aux' : 'panel'}" data-title="${esc(tabTitle)}" title="${esc(subOpenTip(s, nativeOk))}">${nativeOk ? '打开' : '详情'}</button>
+            <button type="button" class="pill-btn sm btn-open-conv" data-conv="${esc(s.id)}" data-open-mode="${nativeOk ? 'aux' : 'panel'}" data-title="${esc(tabTitle)}" title="${esc(subOpenTip(s, nativeOk))}">${nativeOk ? tr('打开', 'Open') : tr('详情', 'Details')}</button>
           </div>`;
         }).join('')}
       </div>` : '';
 
     const subBackBar = p.isSub && p.root ? `
       <div class="usage-top" style="margin-bottom:8px">
-        <button type="button" class="pill-btn sm" id="btn-back-parent" data-root="${esc(p.root)}">← 返回主对话</button>
-        <span class="tonal-tag">子代理详情</span>
+        <button type="button" class="pill-btn sm" id="btn-back-parent" data-root="${esc(p.root)}">${tr('← 返回主对话', '← Back to parent')}</button>
+        <span class="tonal-tag">${tr('子代理详情', 'Subagent details')}</span>
       </div>` : '';
 
     const warmTxt = cache.warmLeftSec
-      ? `<span class="ok">热 · ${fmtDur(cache.warmLeftSec)}</span>`
-      : `<span>冷 · ${Math.round((cache.ttlSec || 300) / 60)}m TTL</span>`;
-    const ctxLeftInfo = ctx.turnsLeft ? `剩 ${fmtTok(ctx.left)} · ~${ctx.turnsLeft} 轮` : `剩 ${fmtTok(ctx.left)}`;
+      ? `<span class="ok">${tr('热', 'Warm')} · ${fmtDur(cache.warmLeftSec)}</span>`
+      : `<span>${tr('冷', 'Cold')} · ${Math.round((cache.ttlSec || 300) / 60)}m TTL</span>`;
+    const ctxLeftInfo = ctx.turnsLeft
+      ? tr(`剩 ${fmtTok(ctx.left)} · ~${ctx.turnsLeft} 轮`, `${fmtTok(ctx.left)} left · ~${ctx.turnsLeft} turns`)
+      : tr(`剩 ${fmtTok(ctx.left)}`, `${fmtTok(ctx.left)} left`);
 
     // Context window token breakdown card (Antigravity `tokenBreakdown`)
     let ctxBdHtml = '';
@@ -628,23 +772,23 @@
       const freeTok = ctxMax > 0 ? Math.max(0, ctxMax - ctxUsed) : 0;
       const fmtShare = (n) => `${Math.round((n / denom) * 100)}%`;
       const metaParts = [];
-      if (instTok > 0) metaParts.push(`指令与工具 ${fmtTok(instTok)}`);
-      if (chatTok > 0) metaParts.push(`对话 ${fmtTok(chatTok)}`);
-      if (ctxMax > 0) metaParts.push(`可用 ${fmtTok(freeTok)}`);
+      if (instTok > 0) metaParts.push(`${tr('指令与工具', 'Instructions & tools')} ${fmtTok(instTok)}`);
+      if (chatTok > 0) metaParts.push(`${tr('对话', 'Chat')} ${fmtTok(chatTok)}`);
+      if (ctxMax > 0) metaParts.push(`${tr('可用', 'Free')} ${fmtTok(freeTok)}`);
 
       const bdBarSpans = bd.groups.map((g) => {
-        const [label, col] = CTX_BD_META[g.kind] || [g.kind, 'var(--fg-muted)'];
+        const [label, col] = ctxBdMeta(g.kind);
         const w = Math.max(0, (g.tokens / denom) * 100);
         return `<span style="width:${w.toFixed(2)}%;background:${col}" title="${esc(label)} ${fmtTok(g.tokens)} (${fmtShare(g.tokens)})"></span>`;
       }).join('');
 
       const bdRows = bd.groups.map((g) => {
-        const [label, col] = CTX_BD_META[g.kind] || [g.kind, 'var(--fg-muted)'];
+        const [label, col] = ctxBdMeta(g.kind);
         const hasItems = Array.isArray(g.items) && g.items.length > 0;
         const isOpen = hasItems && ctxBdOpenKind === g.kind;
         const tip = hasItems
-          ? `${label}（点击${isOpen ? '收起' : '展开'}明细）：\n` + g.items.slice(0, 6).map((it) => `${it.name}: ${fmtTok(it.tokens)}`).join('\n')
-          : `${label}：${Number(g.tokens).toLocaleString()} tokens（占窗口 ${fmtShare(g.tokens)}）`;
+          ? tr(`${label}（点击${isOpen ? '收起' : '展开'}明细）：\n`, `${label} (click to ${isOpen ? 'collapse' : 'expand'}):\n`) + g.items.slice(0, 6).map((it) => `${it.name}: ${fmtTok(it.tokens)}`).join('\n')
+          : tr(`${label}：${Number(g.tokens).toLocaleString()} tokens（占窗口 ${fmtShare(g.tokens)}）`, `${label}: ${Number(g.tokens).toLocaleString()} tokens (${fmtShare(g.tokens)} of window)`);
         const inner = `
           <span class="ctx-bd-k">
             <i class="ctx-bd-dot" style="--bc:${col}"></i>
@@ -656,8 +800,8 @@
           ? `<button type="button" class="ctx-bd-row clickable${isOpen ? ' open' : ''}" data-ctx-kind="${esc(g.kind)}" title="${esc(tip)}">${inner}</button>`
           : `<div class="ctx-bd-row" title="${esc(tip)}">${inner}</div>`;
       }).join('') + (ctxMax > 0
-        ? `<div class="ctx-bd-row" title="可用上下文空间：${Number(freeTok).toLocaleString()} tokens（${fmtShare(freeTok)}）">
-            <span class="ctx-bd-k"><i class="ctx-bd-dot free"></i><span>可用</span></span>
+        ? `<div class="ctx-bd-row" title="${esc(tr(`可用上下文空间：${Number(freeTok).toLocaleString()} tokens（${fmtShare(freeTok)}）`, `Free context space: ${Number(freeTok).toLocaleString()} tokens (${fmtShare(freeTok)})`))}">
+            <span class="ctx-bd-k"><i class="ctx-bd-dot free"></i><span>${tr('可用', 'Free')}</span></span>
             <span class="ctx-bd-v" style="color:var(--fg-muted)">${fmtTok(freeTok)}<span class="ctx-bd-pct">${fmtShare(freeTok)}</span></span>
           </div>`
         : '');
@@ -665,7 +809,7 @@
       const openGrp = ctxBdOpenKind ? bd.groups.find((g) => g.kind === ctxBdOpenKind && g.items?.length) : null;
       const openItemsHtml = openGrp
         ? `<div class="ctx-bd-items">
-            <div class="ctx-bd-items-head">${esc((CTX_BD_META[openGrp.kind] || [openGrp.kind])[0])}明细（Top ${openGrp.items.length}）</div>
+            <div class="ctx-bd-items-head">${esc(ctxBdMeta(openGrp.kind)[0])}${tr(`明细（Top ${openGrp.items.length}）`, ` breakdown (Top ${openGrp.items.length})`)}</div>
             ${openGrp.items.map((it) => `
               <div class="ctx-bd-item">
                 <span class="ctx-bd-item-name" title="${esc(it.name)}">${esc(it.name)}</span>
@@ -676,7 +820,7 @@
 
       ctxBdHtml = `
         <div class="sec-title">
-          <span>上下文构成</span>
+          <span>${tr('上下文构成', 'Context Breakdown')}</span>
           <span class="sec-meta">${esc(metaParts.join(' · '))}</span>
         </div>
         <div class="surface surface-pad">
@@ -694,7 +838,7 @@
           <div class="ring-top">
             ${ringSvg(ctxPct, ctxColor)}
             <div class="ring-info">
-              <div class="ring-label">上下文窗口</div>
+              <div class="ring-label">${tr('上下文窗口', 'Context Window')}</div>
               <div class="ring-hero" style="color:${ctxColor}">${ctxMax ? ctxPct.toFixed(1) + '%' : '—'}</div>
               <div class="ring-sub">${fmtTok(ctxUsed)}${ctxMax ? ' / ' + fmtTok(ctxMax) : ''}</div>
             </div>
@@ -709,14 +853,14 @@
           <div class="ring-top">
             ${ringSvg(cacheHitPct, 'var(--k-cache)')}
             <div class="ring-info">
-              <div class="ring-label">Prompt 缓存</div>
+              <div class="ring-label">${tr('Prompt 缓存', 'Prompt Cache')}</div>
               <div class="ring-hero" style="color:var(--k-cache)">${pct(lastHit)}</div>
               <div class="ring-sub">${warmTxt}</div>
             </div>
           </div>
           <div class="ring-foot">
-            <span>均值 ${pct(cache.sessionHit)}</span>
-            <span class="ok">省 ${fmtUsd(cache.savedUsd)}</span>
+            <span>${tr('均值', 'Avg')} ${pct(cache.sessionHit)}</span>
+            <span class="ok">${tr('省', 'Saved')} ${fmtUsd(cache.savedUsd)}</span>
           </div>
         </div>
       </div>
@@ -726,56 +870,58 @@
 
       <!-- Tokens & Cost Card -->
       <div class="sec-title">
-        <span>费用与 Token 分布</span>
-        <span class="sec-meta">${v.includesSubagents ? '含子代理 · ' : ''}${fmtTok(t.total)} tok</span>
+        <span>${tr('费用与 Token 分布', 'Cost & Token Split')}</span>
+        <span class="sec-meta">${v.includesSubagents ? tr('含子代理 · ', 'incl. subagents · ') : ''}${fmtTok(t.total)} tok</span>
       </div>
       <div class="surface surface-pad">
         <div class="hero-row">
           <span class="hero-num" style="color:var(--k-cost)">${fmtUsd(v.costConv)}</span>
-          <span class="hero-unit">今日全部 ${todayVal}</span>
+          <span class="hero-unit">${tr('今日全部', 'Today total')} ${todayVal}</span>
         </div>
         ${splitBarHtml}
         <div class="kv-grid">
-          ${kv('未缓存输入', `${fmtTok(t.fresh)} (${fmtUsd(t.costIn)})`)}
-          ${kv('缓存读取', `${fmtTok(t.cache)} (${fmtUsd(t.costCache)})`)}
-          ${t.cacheWrite > 0 ? kv('缓存写入', `${fmtTok(t.cacheWrite)} (${fmtUsd(t.costCacheWrite)})`) : ''}
-          ${kv('模型输出', `${fmtTok(t.out)} (${fmtUsd(t.costOut)})`)}
-          ${kv('消耗速率', t.ratePerHr != null ? fmtUsd(t.ratePerHr) + '/h' : '—')}
-          ${kv('今日 Token', fmtTok(t.todayTokens))}
+          ${kv(tr('未缓存输入', 'Fresh input'), `${fmtTok(t.fresh)} (${fmtUsd(t.costIn)})`)}
+          ${kv(tr('缓存读取', 'Cache read'), `${fmtTok(t.cache)} (${fmtUsd(t.costCache)})`)}
+          ${t.cacheWrite > 0 ? kv(tr('缓存写入', 'Cache write'), `${fmtTok(t.cacheWrite)} (${fmtUsd(t.costCacheWrite)})`) : ''}
+          ${kv(tr('模型输出', 'Output'), `${fmtTok(t.out)} (${fmtUsd(t.costOut)})`)}
+          ${kv(tr('消耗速率', 'Burn rate'), t.ratePerHr != null ? fmtUsd(t.ratePerHr) + '/h' : '—')}
+          ${kv(tr('今日 Token', 'Today tokens'), fmtTok(t.todayTokens))}
         </div>
         ${missPillsHtml}
       </div>
 
       <!-- Dedicated Speed & Timing Card -->
       <div class="sec-title">
-        <span>速度与延迟</span>
-        <span class="sec-meta">会话耗时 ${fmtDur(speed.wallSec)}</span>
+        <span>${tr('速度与延迟', 'Speed & Latency')}</span>
+        <span class="sec-meta">${tr('会话耗时', 'Elapsed')} ${fmtDur(speed.wallSec)}</span>
       </div>
       <div class="surface surface-pad">
         <div class="hero-row" style="margin-bottom:10px">
           <div style="display:flex;align-items:baseline;gap:6px">
             <span class="hero-num" style="color:var(--k-tokens)">${m.tps ? m.tps.toFixed(1) : '—'}</span>
-            <span class="hero-unit">tok/s 最近输出</span>
+            <span class="hero-unit">${tr('tok/s 最近输出', 'tok/s latest')}</span>
           </div>
           <span class="tonal-tag">TTFT ${m.ttftMs ? (m.ttftMs / 1000).toFixed(1) + 's' : '—'}</span>
         </div>
         <div class="kv-grid">
-          ${kv('平均速度', speed.avgTps ? speed.avgTps.toFixed(1) + ' tok/s' : '—')}
-          ${kv('最近首字', m.ttftMs ? (m.ttftMs / 1000).toFixed(1) + 's' : '—')}
-          ${kv('平均首字', speed.avgTtftMs ? (speed.avgTtftMs / 1000).toFixed(1) + 's' : '—')}
-          ${kv('上次上下文 Δ', (ctx.delta >= 0 ? '+' : '') + fmtTok(ctx.delta))}
+          ${kv(tr('平均速度', 'Avg speed'), speed.avgTps ? speed.avgTps.toFixed(1) + ' tok/s' : '—')}
+          ${kv(tr('最近首字', 'Latest TTFT'), m.ttftMs ? (m.ttftMs / 1000).toFixed(1) + 's' : '—')}
+          ${kv(tr('平均首字', 'Avg TTFT'), speed.avgTtftMs ? (speed.avgTtftMs / 1000).toFixed(1) + 's' : '—')}
+          ${kv(tr('上次上下文 Δ', 'Last ctx Δ'), (ctx.delta >= 0 ? '+' : '') + fmtTok(ctx.delta))}
         </div>
-        ${speed.series.length >= 2 ? `<div class="spark-wrap"><span class="spark-lbl">TPS 趋势</span>${sparkAreaSvg(speed.series, 'var(--k-timing)', 'tps-grad')}</div>` : ''}
-        ${ctx.series.length >= 2 ? `<div class="spark-wrap"><span class="spark-lbl">上下文增长</span>${sparkAreaSvg(ctx.series, 'var(--k-context)', 'ctx-grad')}</div>` : ''}
+        ${speed.series.length >= 2 ? `<div class="spark-wrap"><span class="spark-lbl">${tr('TPS 趋势', 'TPS trend')}</span>${sparkAreaSvg(speed.series, 'var(--k-timing)', 'tps-grad')}</div>` : ''}
+        ${ctx.series.length >= 2 ? `<div class="spark-wrap"><span class="spark-lbl">${tr('上下文增长', 'Context growth')}</span>${sparkAreaSvg(ctx.series, 'var(--k-context)', 'ctx-grad')}</div>` : ''}
       </div>
 
       <!-- Antigravity Quota & Projected Consumption Card -->
       <div class="sec-title">
-        <span>Antigravity 额度与预计消耗</span>
-        <span class="sec-meta">已用 / 时间进度</span>
+        <span>${tr('Antigravity 额度与预计消耗', 'Antigravity Quota & Forecast')}</span>
+        <span class="sec-meta">${tr('已用 / 时间进度', 'Used / Elapsed')}</span>
       </div>
       <div class="surface surface-pad">
-        ${quotaRows || '<div class="form-hint">暂无额度数据</div>'}
+        ${quotaRows || `<div class="form-hint">${tr('暂无额度数据', 'No quota data yet')}</div>`}
+        ${creditsHtml}
+        ${bankedHtml}
         ${ovForecastHtml}
       </div>
 
@@ -823,13 +969,15 @@
   function renderTurns(p) {
     const turns = p.turns || [];
     if (!turns.length) {
-      panelTurns.innerHTML = '<div class="empty-msg">暂无模型调用记录</div>';
+      panelTurns.innerHTML = `<div class="empty-msg">${tr('暂无模型调用记录', 'No model calls yet')}</div>`;
       return;
     }
     const total = p.turnsTotal ?? turns.length;
-    const capText = total > turns.length ? `最近 ${turns.length} / 共 ${total} 条` : `共 ${total} 条`;
+    const capText = total > turns.length
+      ? tr(`最近 ${turns.length} / 共 ${total} 条`, `Latest ${turns.length} of ${total}`)
+      : tr(`共 ${total} 条`, `${total} calls`);
     panelTurns.innerHTML = `
-      <div class="sec-title"><span>模型调用记录</span><span class="sec-meta">${capText}</span></div>
+      <div class="sec-title"><span>${tr('模型调用记录', 'Model Calls')}</span><span class="sec-meta">${capText}</span></div>
       <div class="surface">
         ${turns.slice().reverse().map((t) => {
           const m = t.miss;
@@ -838,7 +986,9 @@
             : '';
           const costCls = t.costly ? 'turn-costly' : '';
           const costTip = t.costly
-            ? (m ? `高价调用提醒 · ${missNote(m)}` : '高价调用提醒：缓存已命中，主要来自长上下文或大量输出')
+            ? (m
+                ? tr(`高价调用提醒 · ${missNote(m)}`, `Costly call alert · ${missNote(m)}`)
+                : tr('高价调用提醒：缓存已命中，主要来自长上下文或大量输出', 'Costly call: cache hit, mainly from long context or large output'))
             : '';
           return `
             <div class="item">
@@ -899,7 +1049,7 @@
     if (usageLoading) return;
     usageLoading = true;
     if (!silent && !usageData) {
-      panelUsage.innerHTML = '<div class="empty-msg">加载每日用量数据中…</div>';
+      panelUsage.innerHTML = `<div class="empty-msg">${tr('加载每日用量数据中…', 'Loading daily usage…')}</div>`;
     }
     try {
       const res = await fetch(`/api/usage?days=${usageSpan}`, { cache: 'no-store' });
@@ -910,7 +1060,7 @@
         if (activeTab === 'overview' && last) renderOverview(last);
       }
     } catch (e) {
-      if (!usageData) panelUsage.innerHTML = `<div class="empty-msg err">加载失败：${esc(e.message)}</div>`;
+      if (!usageData) panelUsage.innerHTML = `<div class="empty-msg err">${tr('加载失败：', 'Load failed: ')}${esc(e.message)}</div>`;
     } finally {
       usageLoading = false;
     }
@@ -937,7 +1087,7 @@
     usageDayRefreshTimer = 0;
     const seq = ++usageDayReqSeq;
     if (!silent) {
-      panelUsage.innerHTML = `<div class="empty-msg">加载 ${esc(date)} 调用明细…</div>`;
+      panelUsage.innerHTML = `<div class="empty-msg">${tr(`加载 ${esc(date)} 调用明细…`, `Loading ${esc(date)} call details…`)}</div>`;
     }
     try {
       const res = await fetch(`/api/usage/day?date=${encodeURIComponent(date)}&limit=${dayLimit}`, { cache: 'no-store' });
@@ -962,7 +1112,7 @@
       }
     } catch (e) {
       if (seq !== usageDayReqSeq) return;
-      panelUsage.innerHTML = `<div class="usage-top"><button class="pill-btn sm" id="btn-usage-back">← 返回用量</button></div><div class="empty-msg err">读取明细失败：${esc(e.message)}</div>`;
+      panelUsage.innerHTML = `<div class="usage-top"><button class="pill-btn sm" id="btn-usage-back">${tr('← 返回用量', '← Back to Usage')}</button></div><div class="empty-msg err">${tr('读取明细失败：', 'Failed to load details: ')}${esc(e.message)}</div>`;
       $('btn-usage-back')?.addEventListener('click', closeUsageDay);
     }
   }
@@ -1006,8 +1156,8 @@
 
     const srcBtns = d.cliCalls > 0
       ? `<div class="pill-seg">
-          <button type="button" class="${daySrc === 'all' ? 'on' : ''}" data-dsrc="all">全部</button>
-          <button type="button" class="${daySrc === 'desktop' ? 'on' : ''}" data-dsrc="desktop">桌面端</button>
+          <button type="button" class="${daySrc === 'all' ? 'on' : ''}" data-dsrc="all">${tr('全部', 'All')}</button>
+          <button type="button" class="${daySrc === 'desktop' ? 'on' : ''}" data-dsrc="desktop">${tr('桌面端', 'Desktop')}</button>
           <button type="button" class="${daySrc === 'cli' ? 'on' : ''}" data-dsrc="cli">CLI (${d.cliCalls})</button>
         </div>`
       : '';
@@ -1021,11 +1171,11 @@
       : '';
 
     const missToggle = ms.count > 0
-      ? `<button type="button" class="pill-btn sm ${dayOnlyMiss ? 'on' : ''}" id="btn-day-miss" title="只看缓存未命中的调用">仅未命中 (${ms.count})</button>`
+      ? `<button type="button" class="pill-btn sm ${dayOnlyMiss ? 'on' : ''}" id="btn-day-miss" title="${esc(tr('只看缓存未命中的调用', 'Show cache misses only'))}">${tr(`仅未命中 (${ms.count})`, `Misses (${ms.count})`)}</button>`
       : '';
 
     const convChip = dayConv
-      ? `<button type="button" class="pill-btn sm on" id="btn-clear-conv" title="取消对话筛选">对话: ${esc(convTitle.slice(0, 18))} ×</button>`
+      ? `<button type="button" class="pill-btn sm on" id="btn-clear-conv" title="${esc(tr('取消对话筛选', 'Clear conversation filter'))}">${tr('对话: ', 'Conv: ')}${esc(convTitle.slice(0, 18))} ×</button>`
       : '';
 
     let tableHtml = '';
@@ -1034,7 +1184,7 @@
         const cliTag = c.source === 'cli' ? '<span class="cli-tag">CLI</span>' : '';
         const spanTxt = c.firstAt === c.lastAt ? hm(c.firstAt) : `${hm(c.firstAt)}–${hm(c.lastAt)}`;
         const missCell = c.missCount > 0
-          ? `<td class="c-miss-usd" title="缓存未命中 ${c.missCount} 次，多花约 ${fmtUsd(c.missUsd)}">+${fmtUsd(c.missUsd)} (${c.missCount})</td>`
+          ? `<td class="c-miss-usd" title="${esc(tr(`缓存未命中 ${c.missCount} 次，多花约 ${fmtUsd(c.missUsd)}`, `${c.missCount} cache misses, ~${fmtUsd(c.missUsd)} extra`))}">+${fmtUsd(c.missUsd)} (${c.missCount})</td>`
           : `<td style="color:var(--fg-faint)">—</td>`;
         return `<tr class="clickable" data-pick-conv="${esc(c.convId)}">
           <td class="c-conv" title="${esc(c.convTitle)}">${cliTag}${esc(c.convTitle)}</td>
@@ -1050,8 +1200,8 @@
       }).join('');
       tableHtml = `
         <table class="u-table">
-          <thead><tr><th>对话</th><th>次数</th><th>花费</th><th>占比</th><th>Token</th><th>命中</th><th>Miss</th><th>时段</th><th>模型</th></tr></thead>
-          <tbody>${convRows || '<tr><td colspan="9" style="text-align:center;color:var(--fg-muted);padding:16px">没有符合筛选条件的对话</td></tr>'}</tbody>
+          <thead><tr><th>${tr('对话', 'Conversation')}</th><th>${tr('次数', 'Calls')}</th><th>${tr('花费', 'Cost')}</th><th>${tr('占比', 'Share')}</th><th>Token</th><th>${tr('命中', 'Hit')}</th><th>Miss</th><th>${tr('时段', 'Time')}</th><th>${tr('模型', 'Models')}</th></tr></thead>
+          <tbody>${convRows || `<tr><td colspan="9" style="text-align:center;color:var(--fg-muted);padding:16px">${tr('没有符合筛选条件的对话', 'No conversations match the filter')}</td></tr>`}</tbody>
         </table>`;
     } else {
       const rows = filteredCalls.map((c) => {
@@ -1059,7 +1209,9 @@
         const cliTag = c.source === 'cli' ? '<span class="cli-tag">CLI</span>' : '';
         const missTip = c.miss ? missNote(c.miss) : '';
         const costTip = c.costly
-          ? (c.miss ? `高价调用 · ${missTip}` : '高价调用：缓存已命中，主要来自长上下文或大量输出')
+          ? (c.miss
+              ? tr(`高价调用 · ${missTip}`, `Costly call · ${missTip}`)
+              : tr('高价调用：缓存已命中，主要来自长上下文或大量输出', 'Costly call: cache hit, mainly from long context or large output'))
           : missTip;
         return `<tr>
           <td>${hm(c.at)}</td>
@@ -1073,41 +1225,41 @@
       }).join('');
       tableHtml = `
         <table class="u-table">
-          <thead><tr><th>时间</th><th>对话</th><th>模型</th><th>花费</th><th>入/出</th><th>缓存</th><th>速度/首字</th></tr></thead>
-          <tbody>${rows || '<tr><td colspan="7" style="text-align:center;color:var(--fg-muted);padding:16px">没有符合筛选条件的调用记录</td></tr>'}</tbody>
+          <thead><tr><th>${tr('时间', 'Time')}</th><th>${tr('对话', 'Conversation')}</th><th>${tr('模型', 'Model')}</th><th>${tr('花费', 'Cost')}</th><th>${tr('入/出', 'In/Out')}</th><th>${tr('缓存', 'Cache')}</th><th>${tr('速度/首字', 'Speed/TTFT')}</th></tr></thead>
+          <tbody>${rows || `<tr><td colspan="7" style="text-align:center;color:var(--fg-muted);padding:16px">${tr('没有符合筛选条件的调用记录', 'No calls match the filter')}</td></tr>`}</tbody>
         </table>`;
     }
 
     const loadMoreHtml = dayView === 'calls' && d.truncated
       ? `<div class="load-more-row">
-          <span>当前已加载最新 ${d.shown} / ${d.totalCalls} 条（顶部合计与按对话汇总均覆盖全部）</span>
+          <span>${tr(`当前已加载最新 ${d.shown} / ${d.totalCalls} 条（顶部合计与按对话汇总均覆盖全部）`, `Showing latest ${d.shown} of ${d.totalCalls} calls (totals & conversation summary cover all)`)}</span>
           <div class="btn-group">
-            <button type="button" class="pill-btn sm" id="btn-more-600">再显示 600 条</button>
-            <button type="button" class="pill-btn sm" id="btn-more-all">显示全部 (${d.totalCalls})</button>
+            <button type="button" class="pill-btn sm" id="btn-more-600">${tr('再显示 600 条', 'Load 600 more')}</button>
+            <button type="button" class="pill-btn sm" id="btn-more-all">${tr(`显示全部 (${d.totalCalls})`, `Show all (${d.totalCalls})`)}</button>
           </div>
         </div>`
       : '';
 
     const missBadge = ms.count > 0
-      ? ` <span class="miss-chip" title="当日缓存未命中 ${ms.count} 次，多花约 ${fmtUsd(ms.usd)}">miss +${fmtUsd(ms.usd)}</span>`
+      ? ` <span class="miss-chip" title="${esc(tr(`当日缓存未命中 ${ms.count} 次，多花约 ${fmtUsd(ms.usd)}`, `${ms.count} cache misses today, ~${fmtUsd(ms.usd)} extra`))}">miss +${fmtUsd(ms.usd)}</span>`
       : '';
 
     panelUsage.innerHTML = `
       <div class="usage-top" style="flex-wrap:wrap">
-        <button type="button" class="pill-btn sm" id="btn-usage-back">← 返回用量</button>
-        <span style="font-size:13px;font-weight:600">${esc(d.date)} 调用明细</span>
-        <span class="tonal-tag">${d.totalCalls || 0} 次 · ${fmtUsd(t.usd)}${missBadge}</span>
+        <button type="button" class="pill-btn sm" id="btn-usage-back">${tr('← 返回用量', '← Back to Usage')}</button>
+        <span style="font-size:13px;font-weight:600">${esc(d.date)} ${tr('调用明细', 'Calls')}</span>
+        <span class="tonal-tag">${tr(`${d.totalCalls || 0} 次`, `${d.totalCalls || 0} calls`)} · ${fmtUsd(t.usd)}${missBadge}</span>
       </div>
       <div class="kpi-grid">
-        <div class="kpi-card"><div class="kpi-label">当日花费</div><div class="kpi-val" style="color:var(--k-cost)">${fmtUsd(t.usd)}</div></div>
-        <div class="kpi-card"><div class="kpi-label">调用次数</div><div class="kpi-val" style="color:var(--k-model)">${d.totalCalls || 0}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Token 总数</div><div class="kpi-val" style="color:var(--k-tokens)">${fmtTok(t.tokens)}</div></div>
-        <div class="kpi-card"><div class="kpi-label">缓存命中</div><div class="kpi-val" style="color:var(--k-cache)">${pct(t.hit, 0)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">${tr('当日花费', 'Day Cost')}</div><div class="kpi-val" style="color:var(--k-cost)">${fmtUsd(t.usd)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">${tr('调用次数', 'Calls')}</div><div class="kpi-val" style="color:var(--k-model)">${d.totalCalls || 0}</div></div>
+        <div class="kpi-card"><div class="kpi-label">${tr('Token 总数', 'Total Tokens')}</div><div class="kpi-val" style="color:var(--k-tokens)">${fmtTok(t.tokens)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">${tr('缓存命中', 'Cache Hit')}</div><div class="kpi-val" style="color:var(--k-cache)">${pct(t.hit, 0)}</div></div>
       </div>
       <div class="calls-toolbar">
         <div class="pill-seg">
-          <button type="button" class="${dayView === 'calls' ? 'on' : ''}" data-dview="calls">逐次调用</button>
-          <button type="button" class="${dayView === 'conv' ? 'on' : ''}" data-dview="conv">按对话 (${byConv.length})</button>
+          <button type="button" class="${dayView === 'calls' ? 'on' : ''}" data-dview="calls">${tr('逐次调用', 'By Call')}</button>
+          <button type="button" class="${dayView === 'conv' ? 'on' : ''}" data-dview="conv">${tr(`按对话 (${byConv.length})`, `By Conv (${byConv.length})`)}</button>
         </div>
         ${srcBtns}
         ${missToggle}
@@ -1133,9 +1285,9 @@
     });
     $('btn-day-miss')?.addEventListener('click', () => { dayOnlyMiss = !dayOnlyMiss; renderUsageDay(); });
     $('btn-clear-conv')?.addEventListener('click', () => { dayConv = ''; renderUsageDay(); });
-    panelUsage.querySelectorAll('[data-pick-conv]').forEach((tr) => {
-      tr.addEventListener('click', () => {
-        dayConv = tr.dataset.pickConv;
+    panelUsage.querySelectorAll('[data-pick-conv]').forEach((row) => {
+      row.addEventListener('click', () => {
+        dayConv = row.dataset.pickConv;
         dayView = 'calls';
         renderUsageDay();
       });
@@ -1195,7 +1347,7 @@
   // Build standalone calendar heatmap (independent of 7d/30d/all range selector)
   function buildHeatmapView(srcData) {
     if (!srcData || !Array.isArray(srcData.days)) {
-      return { html: '<div class="form-hint" style="padding:12px 0;text-align:center">加载热力图数据中…</div>', dayMap: new Map() };
+      return { html: `<div class="form-hint" style="padding:12px 0;text-align:center">${tr('加载热力图数据中…', 'Loading heatmap…')}</div>`, dayMap: new Map() };
     }
     const dayMap = new Map();
     for (const d of srcData.days) dayMap.set(d.date, d);
@@ -1232,6 +1384,7 @@
     while (cells.length % 7 !== 0) cells.push({ future: true });
 
     const numWeeks = cells.length / 7;
+    const enMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     const monthSpans = [];
     let lastM = -1;
     for (let w = 0; w < numWeeks; w++) {
@@ -1239,7 +1392,7 @@
         ? cells[w * 7]
         : cells.slice(w * 7, w * 7 + 7).find((x) => x.month);
       if (c && c.month !== lastM) {
-        monthSpans.push(`<span>${c.month}月</span>`);
+        monthSpans.push(`<span>${isEn() ? (enMonths[c.month - 1] || c.month) : `${c.month}月`}</span>`);
         lastM = c.month;
       } else {
         monthSpans.push('<span></span>');
@@ -1260,13 +1413,14 @@
     const peakTxt = peakV <= 0 ? '—'
       : hmMetric === 'usd' ? fmtUsd(peakV)
         : hmMetric === 'tokens' ? fmtTok(peakV)
-          : `${peakV} 次`;
+          : tr(`${peakV} 次`, `${peakV} calls`);
+    const [w1, w3, w5, w7] = isEn() ? ['M', 'W', 'F', 'S'] : ['一', '三', '五', '日'];
 
     const html = `
       <div class="hm-scroll" id="hm-scroll">
         <div class="hm-layout">
           <div class="hm-wdays">
-            <span></span><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span>日</span>
+            <span></span><span>${w1}</span><span></span><span>${w3}</span><span></span><span>${w5}</span><span></span><span>${w7}</span>
           </div>
           <div class="hm-cols">
             <div class="hm-months" style="grid-template-columns:repeat(${numWeeks}, 12px)">${monthSpans.join('')}</div>
@@ -1281,15 +1435,15 @@
         </div>
       </div>
       <div class="hm-foot">
-        <span>近 ${numWeeks} 周活跃 <b>${activeDays}</b> 天 · 连续 <b>${streak}</b> 天 · 峰值 <b>${peakTxt}</b></span>
+        <span>${tr(`近 ${numWeeks} 周活跃 <b>${activeDays}</b> 天 · 连续 <b>${streak}</b> 天 · 峰值 <b>${peakTxt}</b>`, `<b>${activeDays}</b> active days in ${numWeeks}w · Streak <b>${streak}</b>d · Peak <b>${peakTxt}</b>`)}</span>
         <span class="hm-scale">
-          <span>少</span>
+          <span>${tr('少', 'Less')}</span>
           <i style="background:var(--hm-0)"></i>
           <i style="background:var(--hm-1)"></i>
           <i style="background:var(--hm-2)"></i>
           <i style="background:var(--hm-3)"></i>
           <i style="background:var(--hm-4)"></i>
-          <span>多</span>
+          <span>${tr('多', 'More')}</span>
         </span>
       </div>`;
     return { html, dayMap };
@@ -1318,11 +1472,18 @@
     const acctTier = acct?.tier ? acct.tier.replace(/^Google AI\s*/i, '') : '';
     const acctHidden = !!(u.hideAccountInfo || last?.hideAccountInfo);
     const acctTxt = acctHidden
-      ? (acctTier ? `隐私模式 · ${acctTier}` : '隐私模式')
+      ? (acctTier ? `${tr('隐私模式', 'Privacy mode')} · ${acctTier}` : tr('隐私模式', 'Privacy mode'))
       : acct && acct.masked
         ? `${acct.masked}${acctTier ? ' · ' + acctTier : ''}`
-        : (acctTier || '每日用量统计');
-    const acctTip = acctHidden ? '已随 Antigravity「隐藏姓名和邮箱」隐藏账号邮箱' : acctTxt;
+        : (acctTier || tr('每日用量统计', 'Daily Usage'));
+    const acctTip = acctHidden
+      ? tr('已随 Antigravity「隐藏姓名和邮箱」隐藏账号邮箱', 'Email hidden per Antigravity "Hide name and email" setting')
+      : acctTxt;
+    const aiCredits = last?.account?.aiCredits ?? acct?.aiCredits;
+    const aiCreditsMin = last?.account?.aiCreditsMin ?? acct?.aiCreditsMin;
+    const creditsBadge = aiCredits != null
+      ? `<span class="tonal-tag ${aiCredits <= 0 || (aiCreditsMin != null && aiCredits < aiCreditsMin) ? 'warn' : 'ok'}" title="${esc(tr('Google AI Credits 剩余额度（超配额时可用）', 'Google AI Credits remaining (used after quota is exhausted)'))}">${Number(aiCredits).toLocaleString('en-US')} Credits</span>`
+      : '';
 
     const barsHtml = barItems.map((d, idx) => {
       const showVal = (!isWeekly && barItems.length <= 7 && d.usd > 0) || (d.usd > 0 && (d.isToday || d.date === peakDate));
@@ -1341,7 +1502,7 @@
       const shortD = d.date.slice(5);
       const show = barItems.length <= 7 || d.isToday || idx === 0 || idx % step === 0;
       const rstMark = d.resets?.length ? '↺' : '';
-      const txt = show ? (d.isToday ? '今天' : shortD) + rstMark : rstMark;
+      const txt = show ? (d.isToday ? tr('今天', 'Today') : shortD) + rstMark : rstMark;
       return `<span class="${d.isToday ? 'today' : ''}" title="${esc(formatResetTip(d.resets))}">${txt}</span>`;
     }).join('');
 
@@ -1356,9 +1517,10 @@
       const rstTip = formatResetTip(d.resets);
       const rstBadge = d.resets?.length ? ` <span class="reset-tag" title="${esc(rstTip)}">↺</span>` : '';
       const qTxt = ([qg, qc].filter(Boolean).join(' ') || '—') + rstBadge;
-      const cliDot = d.cliCalls > 0 ? `<span class="bf-tag" title="含 ${d.cliCalls} 次 agy CLI 调用">CLI</span>` : '';
+      const cliDot = d.cliCalls > 0 ? `<span class="bf-tag" title="${esc(tr(`含 ${d.cliCalls} 次 agy CLI 调用`, `Includes ${d.cliCalls} agy CLI calls`))}">CLI</span>` : '';
+      const bfTag = d.bf ? `<span class="bf-tag" title="${esc(tr('从对话库补算', 'Backfilled from conversation history'))}">${tr('补', 'BF')}</span>` : '';
       return `<tr class="clickable${d.isToday ? ' today' : ''}" data-date="${esc(d.date)}">
-        <td>${d.isToday ? '今天' : esc(d.date.slice(5))}${d.bf ? '<span class="bf-tag" title="从对话库补算">补</span>' : ''}${cliDot}</td>
+        <td>${d.isToday ? tr('今天', 'Today') : esc(d.date.slice(5))}${bfTag}${cliDot}</td>
         <td class="c-cost">${fmtUsd(d.usd)}</td>
         <td>${d.calls || 0}</td>
         <td>${fmtTok(d.tokens)}</td>
@@ -1377,52 +1539,65 @@
         .join(' · ');
       const tipLines = MISS_ORDER
         .filter((k) => mt.by && mt.by[k])
-        .map((k) => `${MISS_CAUSE[k][1]}：${mt.by[k].count} 次，多花约 ${fmtUsd(mt.by[k].usd)}`)
+        .map((k) => tr(
+          `${missCauseDesc(k)}：${mt.by[k].count} 次，多花约 ${fmtUsd(mt.by[k].usd)}`,
+          `${missCauseDesc(k)}: ${mt.by[k].count}×, ~${fmtUsd(mt.by[k].usd)} extra`
+        ))
         .join('\n');
+      const missBannerTip = tr(
+        `今天缓存未命中 ${mt.count} 次，多花约 ${fmtUsd(mt.usd)}：\n${tipLines}\n\n点击查看今天未命中的调用明细`,
+        `${mt.count} cache misses today, ~${fmtUsd(mt.usd)} extra:\n${tipLines}\n\nClick to view missed calls`
+      );
       missBannerHtml = `
-        <div class="miss-banner" id="btn-miss-today" title="今天缓存未命中 ${mt.count} 次，多花约 ${fmtUsd(mt.usd)}：\n${esc(tipLines)}\n\n点击查看今天未命中的调用明细">
-          <span>今日缓存未命中 +${fmtUsd(mt.usd)}${sharePct}${causes ? ' · ' + esc(causes) : ''}</span>
-          <span style="flex:none;font-weight:600">查看 →</span>
+        <div class="miss-banner" id="btn-miss-today" title="${esc(missBannerTip)}">
+          <span>${tr(`今日缓存未命中 +${fmtUsd(mt.usd)}${sharePct}`, `Today cache misses +${fmtUsd(mt.usd)}${sharePct}`)}${causes ? ' · ' + esc(causes) : ''}</span>
+          <span style="flex:none;font-weight:600">${tr('查看 →', 'View →')}</span>
         </div>`;
     }
 
     const hmView = buildHeatmapView(heatmapData || (usageSpan === 'all' ? u : null));
     const hmLegend = (heatmapData || u)?.legend || legend;
     const forecastsHtml = renderForecastSubcards(u.forecasts || [], false);
-    const spanLabel = usageSpan === 'all' ? `全部 ${u.spanDays || days.length} 天` : `近 ${u.span} 天`;
-    const cliNote = u.hasCli ? ' · 含 agy CLI' : '';
+    const spanLabel = usageSpan === 'all'
+      ? tr(`全部 ${u.spanDays || days.length} 天`, `All ${u.spanDays || days.length}d`)
+      : tr(`近 ${u.span} 天`, `Last ${u.span}d`);
+    const cliNote = u.hasCli ? tr(' · 含 agy CLI', ' · incl. agy CLI') : '';
+    const avgLabel = isWeekly ? tr('周均', 'Avg/wk') : tr('日均', 'Avg/day');
 
     panelUsage.innerHTML = `
       <!-- Top Account Row -->
       <div class="usage-top">
         <span class="acct-badge" title="${esc(acctTip)}">${esc(acctTxt)}</span>
-        <button type="button" class="pill-btn sm" id="btn-usage-refresh" title="刷新用量与热力图">↻ 刷新</button>
+        <div class="btn-group">
+          ${creditsBadge}
+          <button type="button" class="pill-btn sm" id="btn-usage-refresh" title="${esc(tr('刷新用量与热力图', 'Refresh usage & heatmap'))}">${tr('↻ 刷新', '↻ Refresh')}</button>
+        </div>
       </div>
 
       <!-- Today Snapshot KPIs -->
       <div class="kpi-grid">
-        <div class="kpi-card"><div class="kpi-label">今日花费</div><div class="kpi-val" style="color:var(--k-cost)">${fmtUsd(td.usd)}</div></div>
-        <div class="kpi-card"><div class="kpi-label">今日调用</div><div class="kpi-val" style="color:var(--k-model)">${td.calls || 0}</div></div>
-        <div class="kpi-card"><div class="kpi-label">今日 Token</div><div class="kpi-val" style="color:var(--k-tokens)">${fmtTok(td.tokens)}</div></div>
-        <div class="kpi-card"><div class="kpi-label">缓存命中</div><div class="kpi-val" style="color:var(--k-cache)">${pct(td.hit, 0)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">${tr('今日花费', 'Today Cost')}</div><div class="kpi-val" style="color:var(--k-cost)">${fmtUsd(td.usd)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">${tr('今日调用', 'Today Calls')}</div><div class="kpi-val" style="color:var(--k-model)">${td.calls || 0}</div></div>
+        <div class="kpi-card"><div class="kpi-label">${tr('今日 Token', 'Today Tokens')}</div><div class="kpi-val" style="color:var(--k-tokens)">${fmtTok(td.tokens)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">${tr('缓存命中', 'Cache Hit')}</div><div class="kpi-val" style="color:var(--k-cache)">${pct(td.hit, 0)}</div></div>
       </div>
 
       ${missBannerHtml}
 
       <!-- Section 1: Range-Scoped Stacked Bar Chart + Daily Table -->
       <div class="sec-title">
-        <span>花费趋势与每日明细</span>
+        <span>${tr('花费趋势与每日明细', 'Cost Trend & Daily Breakdown')}</span>
         <div class="pill-seg">
-          <button type="button" class="${usageSpan === 7 ? 'on' : ''}" data-span="7">7天</button>
-          <button type="button" class="${usageSpan === 30 ? 'on' : ''}" data-span="30">30天</button>
-          <button type="button" class="${usageSpan === 'all' ? 'on' : ''}" data-span="all">全部</button>
+          <button type="button" class="${usageSpan === 7 ? 'on' : ''}" data-span="7">${tr('7天', '7d')}</button>
+          <button type="button" class="${usageSpan === 30 ? 'on' : ''}" data-span="30">${tr('30天', '30d')}</button>
+          <button type="button" class="${usageSpan === 'all' ? 'on' : ''}" data-span="all">${tr('全部', 'All')}</button>
         </div>
       </div>
       <div class="surface surface-pad surface-gap">
         <div class="period-stats">
           <span>${spanLabel} <b>${fmtUsd(totals.usd)}</b></span>
-          <span>${isWeekly ? '周均' : '日均'} <b>${fmtUsd(avgVal)}</b></span>
-          <span>调用 <b>${totals.calls || 0}</b></span>
+          <span>${avgLabel} <b>${fmtUsd(avgVal)}</b></span>
+          <span>${tr('调用', 'Calls')} <b>${totals.calls || 0}</b></span>
           <span>Token <b>${fmtTok(totals.tokens)}</b></span>
         </div>
 
@@ -1430,28 +1605,28 @@
           <div class="chart-grid-line" style="bottom:50%"></div>
           <div class="chart-bars ${barItems.length <= 10 ? 'wide' : ''}" id="usage-bars">
             ${barsHtml}
-            ${avgPct > 0 ? `<div class="chart-avg" style="bottom:${avgPct.toFixed(1)}%"><span class="chart-avg-lbl">${isWeekly ? '周均' : '日均'} ${fmtUsdShort(avgVal)}</span></div>` : ''}
+            ${avgPct > 0 ? `<div class="chart-avg" style="bottom:${avgPct.toFixed(1)}%"><span class="chart-avg-lbl">${avgLabel} ${fmtUsdShort(avgVal)}</span></div>` : ''}
           </div>
         </div>
         <div class="chart-labels">${labelsHtml}</div>
-        <div class="chart-legend">${legendHtml || '<span class="form-hint">暂无模型花费数据</span>'}</div>
+        <div class="chart-legend">${legendHtml || `<span class="form-hint">${tr('暂无模型花费数据', 'No model cost data')}</span>`}</div>
 
         <div class="sub-tbl-wrap">
           <table class="u-table">
-            <thead><tr><th>日期</th><th>花费</th><th>调用</th><th>Token</th><th>命中</th><th>周额度 Δ</th></tr></thead>
+            <thead><tr><th>${tr('日期', 'Date')}</th><th>${tr('花费', 'Cost')}</th><th>${tr('调用', 'Calls')}</th><th>Token</th><th>${tr('命中', 'Hit')}</th><th>${tr('周额度 Δ', '7d Quota Δ')}</th></tr></thead>
             <tbody>${tableRows}</tbody>
           </table>
         </div>
-        <div class="form-hint" style="margin-top:6px">点击柱子或任意日期行查看当天逐次调用明细${isWeekly ? '（柱图按周合并）' : ''}${cliNote} · 价格：${esc(u.priceSource || 'bundled')}</div>
+        <div class="form-hint" style="margin-top:6px">${tr(`点击柱子或任意日期行查看当天逐次调用明细${isWeekly ? '（柱图按周合并）' : ''}${cliNote} · 价格：${esc(u.priceSource || 'bundled')}`, `Click any bar or row for per-call details${isWeekly ? ' (bars grouped weekly)' : ''}${cliNote} · Prices: ${esc(u.priceSource || 'bundled')}`)}</div>
       </div>
 
       <!-- Section 2: Standalone Calendar Heatmap Card -->
       <div class="sec-title">
-        <span>活跃度热力图</span>
+        <span>${tr('活跃度热力图', 'Activity Heatmap')}</span>
         <div class="pill-seg">
-          <button type="button" class="${hmMetric === 'usd' ? 'on' : ''}" data-hm="usd">花费</button>
+          <button type="button" class="${hmMetric === 'usd' ? 'on' : ''}" data-hm="usd">${tr('花费', 'Cost')}</button>
           <button type="button" class="${hmMetric === 'tokens' ? 'on' : ''}" data-hm="tokens">Token</button>
-          <button type="button" class="${hmMetric === 'calls' ? 'on' : ''}" data-hm="calls">调用</button>
+          <button type="button" class="${hmMetric === 'calls' ? 'on' : ''}" data-hm="calls">${tr('调用', 'Calls')}</button>
         </div>
       </div>
       <div class="surface surface-pad surface-gap">
@@ -1460,7 +1635,7 @@
 
       <!-- Section 3: Weekly Quota Forecasts -->
       ${forecastsHtml ? `
-        <div class="sec-title"><span>每周额度预测</span></div>
+        <div class="sec-title"><span>${tr('每周额度预测', 'Weekly Quota Forecasts')}</span></div>
         <div class="surface surface-pad"><div class="forecast-stack flush">${forecastsHtml}</div></div>` : ''}
     `;
 
@@ -1493,7 +1668,9 @@
       col.addEventListener('mousemove', (ev) => {
         const d = barItems[Number(col.dataset.dayIdx)];
         if (!d) return;
-        const titleLabel = d.weekly ? `周 ${d.rangeLabel}` : `${d.date}${d.bf ? '（补算）' : ''}`;
+        const titleLabel = d.weekly
+          ? tr(`周 ${d.rangeLabel}`, `Week ${d.rangeLabel}`)
+          : `${d.date}${d.bf ? tr('（补算）', ' (backfilled)') : ''}`;
         const part = ev.target.closest('.chart-part');
         if (part) {
           const m = (d.models || []).find((x) => x.name === part.dataset.model);
@@ -1501,8 +1678,8 @@
             const share = d.usd > 0 ? Math.round((m.usd / d.usd) * 100) : 0;
             showHoverCard(
               `<div class="hc-title">${esc(titleLabel)} · ${esc(m.name)}</div>` +
-              `<div class="hc-row"><i style="--mc:${modelColor(m.name, legend)}"></i><span>${fmtUsd(m.usd)}</span><span class="val dim">占 ${share}%</span></div>` +
-              `<div class="dim">${m.calls} 次 · ${fmtTok(m.tokens)} tok · 命中 ${pct(m.hit, 0)}</div>`,
+              `<div class="hc-row"><i style="--mc:${modelColor(m.name, legend)}"></i><span>${fmtUsd(m.usd)}</span><span class="val dim">${tr(`占 ${share}%`, `${share}% share`)}</span></div>` +
+              `<div class="dim">${tr(`${m.calls} 次 · ${fmtTok(m.tokens)} tok · 命中 ${pct(m.hit, 0)}`, `${m.calls} calls · ${fmtTok(m.tokens)} tok · Hit ${pct(m.hit, 0)}`)}</div>`,
               ev
             );
             return;
@@ -1514,8 +1691,8 @@
         const rstHtml = d.resets?.length ? `<div style="color:var(--warning);margin-top:2px">${esc(formatResetTip(d.resets))}</div>` : '';
         showHoverCard(
           `<div class="hc-title">${esc(titleLabel)} · ${fmtUsd(d.usd)}</div>` +
-          (rows || '<div class="dim">无调用</div>') +
-          `<div class="dim" style="margin-top:2px">${d.calls || 0} 次 · ${fmtTok(d.tokens)} tok · 点击看明细</div>` +
+          (rows || `<div class="dim">${tr('无调用', 'No calls')}</div>`) +
+          `<div class="dim" style="margin-top:2px">${tr(`${d.calls || 0} 次 · ${fmtTok(d.tokens)} tok · 点击看明细`, `${d.calls || 0} calls · ${fmtTok(d.tokens)} tok · Click for details`)}</div>` +
           rstHtml,
           ev
         );
@@ -1535,18 +1712,18 @@
       });
     });
 
-    panelUsage.querySelectorAll('.u-table tbody tr[data-date]').forEach((tr) => {
-      const date = tr.dataset.date;
+    panelUsage.querySelectorAll('.u-table tbody tr[data-date]').forEach((row) => {
+      const date = row.dataset.date;
       const barCol = panelUsage.querySelector(`.chart-col[data-date="${date}"]`);
-      tr.addEventListener('mouseenter', () => barCol?.classList.add('hl-row'));
-      tr.addEventListener('mouseleave', () => barCol?.classList.remove('hl-row'));
-      tr.addEventListener('click', () => openUsageDay(date));
+      row.addEventListener('mouseenter', () => barCol?.classList.add('hl-row'));
+      row.addEventListener('mouseleave', () => barCol?.classList.remove('hl-row'));
+      row.addEventListener('click', () => openUsageDay(date));
     });
 
     // Anchor heatmap scroll to latest week + wire hover tooltip & click drill-down
     const hmScroll = $('hm-scroll');
     if (hmScroll) hmScroll.scrollLeft = hmScroll.scrollWidth;
-    const wdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    const wdays = isEn() ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] : ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
     panelUsage.querySelectorAll('[data-hm-date]').forEach((cell) => {
       const d = hmView.dayMap.get(cell.dataset.hmDate);
       if (!d) return;
@@ -1557,8 +1734,8 @@
         const rstHtml = d.resets?.length ? `<div style="color:var(--warning);margin-top:2px">${esc(formatResetTip(d.resets))}</div>` : '';
         showHoverCard(
           `<div class="hc-title">${esc(d.date)} (${wdays[d.dow] || ''}) · ${fmtUsd(d.usd)}</div>` +
-          (rows || '<div class="dim">当日无调用</div>') +
-          (d.calls ? `<div class="dim" style="margin-top:2px">${d.calls} 次 · ${fmtTok(d.tokens)} tok · 命中 ${pct(d.hit, 0)} · 点击看明细</div>` : '') +
+          (rows || `<div class="dim">${tr('当日无调用', 'No calls on this day')}</div>`) +
+          (d.calls ? `<div class="dim" style="margin-top:2px">${tr(`${d.calls} 次 · ${fmtTok(d.tokens)} tok · 命中 ${pct(d.hit, 0)} · 点击看明细`, `${d.calls} calls · ${fmtTok(d.tokens)} tok · Hit ${pct(d.hit, 0)} · Click for details`)}</div>` : '') +
           rstHtml,
           ev
         );
@@ -1589,10 +1766,10 @@
 
     panelTheme.innerHTML = `
       <div class="sec-title">
-        <span>配色主题</span>
+        <span>${tr('配色主题', 'Color Palettes')}</span>
         <div class="btn-group">
           <span id="theme-save-state" class="save-state"></span>
-          <button type="button" id="btn-look-reset" class="pill-btn sm">恢复默认</button>
+          <button type="button" id="btn-look-reset" class="pill-btn sm">${tr('恢复默认', 'Reset')}</button>
         </div>
       </div>
       <div class="pal-grid">
@@ -1600,7 +1777,7 @@
           <button type="button" class="pal-tile ${look.palette === pal.id ? 'on' : ''}" data-pal-id="${esc(pal.id)}">
             <div class="pal-head">
               <span class="pal-name">${esc(pal.name)}</span>
-              <span class="pal-tag">${look.palette === pal.id ? '使用中' : esc(pal.desc)}</span>
+              <span class="pal-tag">${look.palette === pal.id ? tr('使用中', 'Active') : esc(isEn() && pal.descEn ? pal.descEn : pal.desc)}</span>
             </div>
             <div class="pal-dots agy-statusline-bar${darkCls}" data-pal="${esc(pal.id)}">
               <span style="background:var(--k-model)"></span>
@@ -1613,14 +1790,14 @@
           </button>`).join('')}
       </div>
 
-      <div class="sec-title"><span>外形与细节</span></div>
+      <div class="sec-title"><span>${tr('外形与细节', 'Style & Details')}</span></div>
       <div class="surface">
-        ${rowHtml('外形样式', 'skin', [['plain', 'Plain'], ['pill', 'Pill'], ['powerline', 'Powerline']])}
-        ${rowHtml('额度进度条', 'bars', [['thin', '细条'], ['cells', '10格'], ['ring', '圆环'], ['none', '隐藏']])}
-        ${rowHtml('信息密度', 'density', [['compact', '紧凑'], ['full', '完整']])}
-        ${rowHtml('图标样式', 'icons', [['solid', '实心'], ['outline', '线条'], ['unicode', '字符'], ['off', '关闭']])}
+        ${rowHtml(tr('外形样式', 'Bar style'), 'skin', [['plain', 'Plain'], ['pill', 'Pill'], ['powerline', 'Powerline']])}
+        ${rowHtml(tr('额度进度条', 'Quota bar'), 'bars', [['thin', tr('细条', 'Thin')], ['cells', tr('10格', 'Cells')], ['ring', tr('圆环', 'Ring')], ['none', tr('隐藏', 'Hide')]])}
+        ${rowHtml(tr('信息密度', 'Density'), 'density', [['compact', tr('紧凑', 'Compact')], ['full', tr('完整', 'Full')]])}
+        ${rowHtml(tr('图标样式', 'Icons'), 'icons', [['solid', tr('实心', 'Solid')], ['outline', tr('线条', 'Outline')], ['unicode', tr('字符', 'Glyphs')], ['off', tr('关闭', 'Off')]])}
       </div>
-      <div class="form-hint" style="margin:8px 4px 0">所有配色均含浅色与深色两版，随 Antigravity 明暗主题自动切换；点选后立刻反映在顶部状态栏预览并自动同步到所有窗口。</div>
+      <div class="form-hint" style="margin:8px 4px 0">${tr('所有配色均含浅色与深色两版，随 Antigravity 明暗主题自动切换；点选后立刻反映在顶部状态栏预览并自动同步到所有窗口。', 'Every palette has light and dark variants following Antigravity’s theme; selections preview immediately and sync across all windows.')}</div>
     `;
 
     const updateLook = (patch) => {
@@ -1638,11 +1815,11 @@
 
   // ---------------------------------------------------------------- Settings tab (Antigravity Tonal Quiet)
   const SEGMENTS = [
-    ['model', '模型'], ['git', 'Git'], ['context', '上下文'], ['cache', '缓存命中'],
-    ['cost', '对话花费'], ['today', '今日花费'], ['ttft', '首字延迟'], ['speed', '输出速度'],
-    ['quota_5h', '5 小时额度'], ['quota_7d', '7 天额度'], ['running', '运行状态'], ['subagents', '子代理行'],
+    ['model', '模型', 'Model'], ['git', 'Git', 'Git'], ['context', '上下文', 'Context'], ['cache', '缓存命中', 'Cache'],
+    ['cost', '对话花费', 'Conv Cost'], ['today', '今日花费', 'Today'], ['ttft', '首字延迟', 'TTFT'], ['speed', '输出速度', 'Speed'],
+    ['quota_5h', '5 小时额度', '5h Quota'], ['quota_7d', '7 天额度', '7d Quota'], ['running', '运行状态', 'Status'], ['subagents', '子代理行', 'Subagents'],
   ];
-  const CTX_PRESETS = [[0, '自动'], [200000, '200K'], [256000, '256K'], [512000, '512K'], [1000000, '1M']];
+  const CTX_PRESETS = [[0, '自动', 'Auto'], [200000, '200K', '200K'], [256000, '256K', '256K'], [512000, '512K', '512K'], [1000000, '1M', '1M']];
   const CHECK_SVG = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>';
 
   function readSettingsForm() {
@@ -1651,6 +1828,7 @@
       const chip = panelSettings.querySelector(`[data-seg="${k}"]`);
       seg[k] = chip ? chip.getAttribute('aria-pressed') === 'true' : true;
     }
+    const langActive = panelSettings.querySelector('[data-lang].on');
     const rlActive = panelSettings.querySelector('[data-rl].on');
     const ctxActive = panelSettings.querySelector('[data-ctx].on');
     const ctxSel = $('cfg-ctx-win-custom');
@@ -1658,8 +1836,10 @@
     return {
       bar_enabled: $('cfg-bar-on').checked,
       dynamic_tab_title: $('cfg-tab-title').checked,
+      toolbar_shortcut: $('cfg-toolbar-shortcut').checked,
       bar_segments: seg,
       ui_zh: $('cfg-zh').checked,
+      panel_lang: langActive ? langActive.dataset.lang : 'zh',
       relaunch_mode: rlActive ? rlActive.dataset.rl : 'never',
       online_updates: $('cfg-online-upd').checked,
       online_data_sync: $('cfg-data-sync').checked,
@@ -1679,7 +1859,7 @@
   }
 
   function tipBtn(id) {
-    return `<button type="button" class="tip-btn ${openTip === id ? 'open' : ''}" data-tip="${id}" title="查看说明" aria-expanded="${openTip === id}">?</button>`;
+    return `<button type="button" class="tip-btn ${openTip === id ? 'open' : ''}" data-tip="${id}" title="${esc(tr('查看说明', 'Show details'))}" aria-expanded="${openTip === id}">?</button>`;
   }
 
   function renderSettings(p, force = false) {
@@ -1690,6 +1870,7 @@
     }
     const c = activeConfig(p);
     const sg = c.bar_segments || {};
+    const panelLang = c.panel_lang || 'zh';
     const rlMode = c.relaunch_mode || 'never';
     const ctxVal = Number(c.context_limit_override) || 0;
     const isPresetCtx = CTX_PRESETS.some(([v]) => v === ctxVal);
@@ -1697,11 +1878,11 @@
 
     const ctxControlHtml = isPresetCtx
       ? `<div class="pill-seg">
-          ${CTX_PRESETS.map(([v, label]) => `<button type="button" data-ctx="${v}" class="${ctxVal === v ? 'on' : ''}">${label}</button>`).join('')}
+          ${CTX_PRESETS.map(([v, zh, en]) => `<button type="button" data-ctx="${v}" class="${ctxVal === v ? 'on' : ''}">${isEn() ? en : zh}</button>`).join('')}
         </div>`
       : `<select id="cfg-ctx-win-custom" class="t-select">
-          ${CTX_PRESETS.map(([v, label]) => `<option value="${v}">${label}</option>`).join('')}
-          <option value="${ctxVal}" selected>${fmtTok(ctxVal)} (自定义)</option>
+          ${CTX_PRESETS.map(([v, zh, en]) => `<option value="${v}">${isEn() ? en : zh}</option>`).join('')}
+          <option value="${ctxVal}" selected>${fmtTok(ctxVal)} (${tr('自定义', 'Custom')})</option>
         </select>`;
 
     panelSettings.innerHTML = `
@@ -1710,92 +1891,117 @@
 
       <!-- Section 1: Statusline Bar -->
       <div class="sec-title">
-        <span>输入框状态栏</span>
-        <span id="save-state" class="save-state">自动保存</span>
+        <span>${tr('输入框状态栏', 'Input Statusline')}</span>
+        <span id="save-state" class="save-state">${tr('自动保存', 'Auto-save')}</span>
       </div>
       <div class="surface">
         <div class="item">
           <div class="item-info">
-            <div class="item-title">在输入框上方显示状态栏 ${tipBtn('bar')}</div>
-            <div class="item-sub">配色与外形样式请在「外观」页切换</div>
+            <div class="item-title">${tr('在输入框上方显示状态栏', 'Show statusline above chat input')} ${tipBtn('bar')}</div>
+            <div class="item-sub">${tr('配色与外形样式请在「外观」页切换', 'Change palettes & visual style in the Theme tab')}</div>
           </div>
           <label class="m3-sw">
             <input id="cfg-bar-on" type="checkbox" ${c.bar_enabled !== false ? 'checked' : ''} />
             <span></span>
           </label>
         </div>
-        ${openTip === 'bar' ? '<div class="tip-drawer">状态栏通过本地调试端口注入至对话输入框上方。点击下方任意字段标签立刻反映在顶部预览并自动保存到 config.toml。</div>' : ''}
+        ${openTip === 'bar' ? `<div class="tip-drawer">${tr('状态栏通过本地调试端口注入至对话输入框上方。点击下方任意字段标签立刻反映在顶部预览并自动保存到 config.toml。', 'Injected above the chat input over the local debug port. Toggle any segment chip below to preview immediately and save to config.toml.')}</div>` : ''}
         <div class="chip-cloud ${c.bar_enabled !== false ? '' : 'off'}">
-          ${SEGMENTS.map(([k, label]) => {
+          ${SEGMENTS.map(([k, zh, en]) => {
             const on = sg[k] !== false;
+            const label = isEn() ? en : zh;
             return `<button type="button" class="t-chip ${on ? 'on' : ''}" data-seg="${k}" aria-pressed="${on}">${on ? CHECK_SVG : ''}<span>${label}</span></button>`;
           }).join('')}
         </div>
         <div class="item">
           <div class="item-info">
-            <div class="item-title">动态右侧标签标题 ${tipBtn('tabtitle')}</div>
-            <div class="item-sub">右侧面板标签实时显示上下文占比与花费（2.38+）</div>
+            <div class="item-title">${tr('动态右侧标签标题', 'Dynamic sidecar tab title')} ${tipBtn('tabtitle')}</div>
+            <div class="item-sub">${tr('右侧面板标签实时显示上下文占比与花费（2.38+）', 'Show live context % and cost on the side panel tab (2.38+)')}</div>
           </div>
           <label class="m3-sw">
             <input id="cfg-tab-title" type="checkbox" ${c.dynamic_tab_title !== false ? 'checked' : ''} />
             <span></span>
           </label>
         </div>
-        ${openTip === 'tabtitle' ? '<div class="tip-drawer">使用 Antigravity 2.38+ 的 setTabTitle 接口，在右侧辅助面板标签页实时显示上下文占比与当前对话花费（如 37% · $1.73）；关闭则恢复默认 Statusline。</div>' : ''}
+        ${openTip === 'tabtitle' ? `<div class="tip-drawer">${tr('使用 Antigravity 2.38+ 的 setTabTitle 接口，在右侧辅助面板标签页实时显示上下文占比与当前对话花费（如 37% · $1.73）；关闭则恢复默认 Statusline。', 'Uses Antigravity 2.38+ setTabTitle to show live context usage and conversation cost (e.g. 37% · $1.73) on the side panel tab; turn off to restore "Statusline".')}</div>` : ''}
+        <div class="item">
+          <div class="item-info">
+            <div class="item-title">${tr('标题栏右上角快捷图标', 'Titlebar shortcut icon')} ${tipBtn('toolbar')}</div>
+            <div class="item-sub">${tr('在窗口右上角显示一键开关 Statusline 面板图标（2.38+）', 'Show quick-toggle Statusline icon in the top-right titlebar (2.38+)')}</div>
+          </div>
+          <label class="m3-sw">
+            <input id="cfg-toolbar-shortcut" type="checkbox" ${c.toolbar_shortcut !== false ? 'checked' : ''} />
+            <span></span>
+          </label>
+        </div>
+        ${openTip === 'toolbar' ? `<div class="tip-drawer">${tr('在 Antigravity 2.38+ 右上角标题栏显示 Statusline 快捷图标，点击可一键展开或收起右侧面板。关闭后通过本地调试端口即时隐藏（无需重启或修改插件清单）；若未开启调试端口则默认保持显示。', 'Shows a quick-toggle Statusline icon in the Antigravity 2.38+ top-right titlebar. Turning it off hides the button immediately across all windows via the local debug port without modifying plugin manifests (stays shown if debug port is not connected).')}</div>` : ''}
       </div>
 
-      <!-- Section 2: Chinese UI & Debug Launch -->
-      <div class="sec-title"><span>语言与调试启动</span></div>
+      <!-- Section 2: Language & Debug Launch -->
+      <div class="sec-title"><span>${tr('语言与调试启动', 'Language & Debug Launch')}</span></div>
       <div class="surface">
         <div class="item">
           <div class="item-info">
-            <div class="item-title">中文界面（含 Swarm） ${tipBtn('zh')}</div>
-            <div class="item-sub">即时生效，不动对话内容与代码</div>
+            <div class="item-title">${tr('面板与状态栏提示语言', 'Panel & tooltip language')} ${tipBtn('lang')}</div>
+            <div class="item-sub">${tr('切换本面板与状态栏悬停提示的中英文', 'Language for this panel and statusline hover tooltips')}</div>
+          </div>
+          <div class="pill-seg">
+            ${[['zh', '中文'], ['en', 'English'], ['auto', tr('跟随汉化', 'Follow UI')]].map(([v, label]) =>
+              `<button type="button" data-lang="${v}" class="${panelLang === v ? 'on' : ''}">${label}</button>`
+            ).join('')}
+          </div>
+        </div>
+        ${openTip === 'lang' ? `<div class="tip-drawer">${tr('选择「跟随汉化」时，开启 Antigravity 中文界面则显示中文，关闭则自动切换为英文。', 'When set to "Follow UI", shows Chinese while Antigravity Chinese UI is enabled and English otherwise.')}</div>` : ''}
+
+        <div class="item">
+          <div class="item-info">
+            <div class="item-title">${tr('中文界面（含 Swarm）', 'Antigravity Chinese UI (incl. Swarm)')} ${tipBtn('zh')}</div>
+            <div class="item-sub">${tr('即时生效，不动对话内容与代码', 'Applies instantly without touching messages or code')}</div>
           </div>
           <label class="m3-sw">
             <input id="cfg-zh" type="checkbox" ${c.ui_zh ? 'checked' : ''} />
             <span></span>
           </label>
         </div>
-        ${openTip === 'zh' ? '<div class="tip-drawer">将 Antigravity 主界面与 Swarm 面板文案实时译为中文，词典来源于 agy-zh-pack。打开或关闭均立刻生效，无需刷新窗口。</div>' : ''}
+        ${openTip === 'zh' ? `<div class="tip-drawer">${tr('将 Antigravity 主界面与 Swarm 面板文案实时译为中文，词典来源于 agy-zh-pack。打开或关闭均立刻生效，无需刷新窗口。', 'Translates Antigravity UI and Swarm panes into Simplified Chinese in real time using the agy-zh-pack dictionary. Takes effect immediately without reload.')}</div>` : ''}
 
         <div class="item">
           <div class="item-info">
-            <div class="item-title">临时切回英文</div>
-            <div class="item-sub">快捷键 ${shortcutKey}，不改配置、刷新恢复中文</div>
+            <div class="item-title">${tr('临时切回英文', 'Temporarily pause Chinese UI')}</div>
+            <div class="item-sub">${tr(`快捷键 ${shortcutKey}，不改配置、刷新恢复中文`, `Shortcut ${shortcutKey}; keeps config, restores on reload`)}</div>
           </div>
-          <button id="btn-toggle-en" type="button" class="pill-btn" ${c.ui_zh ? '' : 'disabled'}>${liveStatus?.zhPaused ? '切回中文' : '临时英文'}</button>
+          <button id="btn-toggle-en" type="button" class="pill-btn" ${c.ui_zh ? '' : 'disabled'}>${liveStatus?.zhPaused ? tr('切回中文', 'Resume ZH') : tr('临时英文', 'Pause ZH')}</button>
         </div>
 
         <div class="item">
           <div class="item-info">
-            <div class="item-title">未带调试端口启动时 ${tipBtn('rl')}</div>
-            <div class="item-sub">启动检测策略</div>
+            <div class="item-title">${tr('未带调试端口启动时', 'When launched without debug port')} ${tipBtn('rl')}</div>
+            <div class="item-sub">${tr('启动检测策略', 'Startup detection policy')}</div>
           </div>
           <div class="pill-seg">
-            ${[['never', '不处理'], ['ask', '询问'], ['auto', '自动']].map(([v, label]) =>
+            ${[['never', tr('不处理', 'Ignore')], ['ask', tr('询问', 'Ask')], ['auto', tr('自动', 'Auto')]].map(([v, label]) =>
               `<button type="button" data-rl="${v}" class="${rlMode === v ? 'on' : ''}">${label}</button>`
             ).join('')}
           </div>
         </div>
-        ${openTip === 'rl' ? '<div class="tip-drawer">先核验主进程命令行确实未带 --remote-debugging-port 再触发，防止端口短暂繁忙时误重启 Antigravity。</div>' : ''}
+        ${openTip === 'rl' ? `<div class="tip-drawer">${tr('先核验主进程命令行确实未带 --remote-debugging-port 再触发，防止端口短暂繁忙时误重启 Antigravity。', 'Verifies the main process command line truly lacks --remote-debugging-port before prompting or relaunching.')}</div>` : ''}
 
         <div class="item">
           <div class="item-info">
-            <div class="item-title">以调试模式重启 Antigravity</div>
-            <div class="item-sub" id="restart-hint">${restartPending ? '正在退出 Antigravity，稍后自动重新打开…' : '关闭所有窗口并附带调试端口重新打开'}</div>
+            <div class="item-title">${tr('以调试模式重启 Antigravity', 'Restart Antigravity with debug port')}</div>
+            <div class="item-sub" id="restart-hint">${restartPending ? tr('正在退出 Antigravity，稍后自动重新打开…', 'Quitting Antigravity and reopening shortly…') : tr('关闭所有窗口并附带调试端口重新打开', 'Closes all windows and reopens with remote debugging enabled')}</div>
           </div>
-          <button id="btn-restart" type="button" class="pill-btn err" ${restartPending ? 'disabled' : ''}>${restartPending ? '重启中…' : '重启'}</button>
+          <button id="btn-restart" type="button" class="pill-btn err" ${restartPending ? 'disabled' : ''}>${restartPending ? tr('重启中…', 'Restarting…') : tr('重启', 'Restart')}</button>
         </div>
       </div>
 
       <!-- Section 3: Updates & Online Data Sync -->
-      <div class="sec-title"><span>更新与在线数据</span></div>
+      <div class="sec-title"><span>${tr('更新与在线数据', 'Updates & Online Data')}</span></div>
       <div class="surface">
         <div class="item">
           <div class="item-info">
-            <div class="item-title">自动检查插件更新</div>
-            <div class="item-sub" id="plugin-update-summary">加载版本信息中…</div>
+            <div class="item-title">${tr('自动检查插件更新', 'Auto-check plugin updates')}</div>
+            <div class="item-sub" id="plugin-update-summary">${tr('加载版本信息中…', 'Loading version info…')}</div>
           </div>
           <div class="btn-group">
             <span id="plugin-update-btns" class="btn-group"></span>
@@ -1809,11 +2015,11 @@
 
         <div class="item">
           <div class="item-info">
-            <div class="item-title">在线同步词典与价格表</div>
-            <div class="item-sub" id="data-sync-summary">加载同步状态中…</div>
+            <div class="item-title">${tr('在线同步词典与价格表', 'Sync dictionary & prices online')}</div>
+            <div class="item-sub" id="data-sync-summary">${tr('加载同步状态中…', 'Loading sync status…')}</div>
           </div>
           <div class="btn-group">
-            <button type="button" id="btn-sync-data" class="pill-btn sm">同步</button>
+            <button type="button" id="btn-sync-data" class="pill-btn sm">${tr('同步', 'Sync')}</button>
             <label class="m3-sw">
               <input id="cfg-data-sync" type="checkbox" ${c.online_data_sync !== false ? 'checked' : ''} />
               <span></span>
@@ -1824,33 +2030,33 @@
       </div>
 
       <!-- Section 4: Calculation Config (config.toml) -->
-      <div class="sec-title"><span>计算口径</span><span class="sec-meta">config.toml</span></div>
+      <div class="sec-title"><span>${tr('计算口径', 'Calculation')}</span><span class="sec-meta">config.toml</span></div>
       <div class="surface">
         <div class="item">
           <div class="item-info">
-            <div class="item-title">上下文上限</div>
-            <div class="item-sub">默认使用后台 maxContextTokens</div>
+            <div class="item-title">${tr('上下文上限', 'Context window limit')}</div>
+            <div class="item-sub">${tr('默认使用后台 maxContextTokens', 'Defaults to backend maxContextTokens')}</div>
           </div>
           ${ctxControlHtml}
         </div>
         <div class="item">
           <div class="item-info">
-            <div class="item-title">Prompt 缓存 TTL（秒）</div>
-            <div class="item-sub">概览页「缓存热度」倒计时</div>
+            <div class="item-title">${tr('Prompt 缓存 TTL（秒）', 'Prompt cache TTL (sec)')}</div>
+            <div class="item-sub">${tr('概览页「缓存热度」倒计时', 'Warm-cache countdown in Overview')}</div>
           </div>
           <input id="cfg-ttl" type="number" step="30" min="30" class="t-input" value="${c.cache_ttl_sec || 300}" />
         </div>
         <div class="item">
           <div class="item-info">
-            <div class="item-title">高价调用提醒阈值（$）</div>
-            <div class="item-sub">达标在状态栏与明细标红，填 0 关闭</div>
+            <div class="item-title">${tr('高价调用提醒阈值（$）', 'Costly call alert threshold ($)')}</div>
+            <div class="item-sub">${tr('达标在状态栏与明细标红，填 0 关闭', 'Highlights calls in bar & details; 0 disables')}</div>
           </div>
           <input id="cfg-costly" type="number" step="0.1" min="0" class="t-input" value="${c.costly_call_usd ?? 0.5}" />
         </div>
         <div class="item">
           <div class="item-info">
-            <div class="item-title">总计包含子代理</div>
-            <div class="item-sub">将子代理 Token 与费用计入主对话总计</div>
+            <div class="item-title">${tr('总计包含子代理', 'Include subagents in totals')}</div>
+            <div class="item-sub">${tr('将子代理 Token 与费用计入主对话总计', 'Roll subagent tokens & cost into the root conversation')}</div>
           </div>
           <label class="m3-sw">
             <input id="cfg-sub" type="checkbox" ${c.include_subagents !== false ? 'checked' : ''} />
@@ -1858,7 +2064,7 @@
           </label>
         </div>
       </div>
-      <div class="form-hint" style="margin:8px 4px 0">模型单价（含 Claude 缓存写入与分时调价）可在 config.toml 的 [[models]] 中自定义。</div>
+      <div class="form-hint" style="margin:8px 4px 0">${tr('模型单价（含 Claude 缓存写入与分时调价）可在 config.toml 的 [[models]] 中自定义。', 'Custom model rates (including Claude cache-write and scheduled price tiers) can be configured under [[models]] in config.toml.')}</div>
     `;
 
     panelSettings.querySelectorAll('[data-tip]').forEach((b) => {
@@ -1874,6 +2080,12 @@
         chip.classList.toggle('on', next);
         const label = chip.querySelector('span')?.textContent || '';
         chip.innerHTML = `${next ? CHECK_SVG : ''}<span>${esc(label)}</span>`;
+        onSettingsChange();
+      });
+    });
+    panelSettings.querySelectorAll('[data-lang]').forEach((b) => {
+      b.addEventListener('click', () => {
+        panelSettings.querySelectorAll('[data-lang]').forEach((x) => x.classList.toggle('on', x === b));
         onSettingsChange();
       });
     });
@@ -1920,35 +2132,38 @@
     const rel = s?.release || {};
     const debugOk = j ? !!j.debug : true;
     const title = !j
-      ? '检测连接状态中…'
+      ? tr('检测连接状态中…', 'Checking connection…')
       : debugOk
-        ? `调试端口已连接${j.zhPaused ? '（当前临时英文）' : ''}`
-        : '未连上调试端口：状态栏和中文界面需要调试模式启动';
-    let sub = '加载版本信息中…';
+        ? tr(
+            `调试端口已连接${j.zhPaused ? '（当前临时英文）' : ''}`,
+            `Debug port connected${j.zhPaused ? ' (ZH paused)' : ''}`
+          )
+        : tr('未连上调试端口：状态栏和中文界面需要调试模式启动', 'Debug port not connected: statusline & Chinese UI require debug launch');
+    let sub = tr('加载版本信息中…', 'Loading version info…');
     if (s) {
       sub = s.available
-        ? `v${s.current} → 发现新版本 v${rel.latest}`
-        : `当前 v${s.current}${rel.latest ? ' · 已是最新' : ''}`;
+        ? tr(`v${s.current} → 发现新版本 v${rel.latest}`, `v${s.current} → v${rel.latest} available`)
+        : tr(`当前 v${s.current}${rel.latest ? ' · 已是最新' : ''}`, `v${s.current}${rel.latest ? ' · Up to date' : ''}`);
     }
     const ico = debugOk
       ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M5 13l4 4L19 7"/></svg>'
       : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 9v4m0 4h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>';
 
     const quickUpdBtn = s?.available && s?.canSelfUpdate
-      ? `<button type="button" class="pill-btn sm pri" id="btn-banner-upd" ${s.installing ? 'disabled' : ''}>${s.installing ? '更新中…' : '更新 v' + esc(rel.latest)}</button>`
+      ? `<button type="button" class="pill-btn sm pri" id="btn-banner-upd" ${s.installing ? 'disabled' : ''}>${s.installing ? tr('更新中…', 'Updating…') : tr('更新 v', 'Update v') + esc(rel.latest)}</button>`
       : '';
 
     let diagHtml = '';
     if (diagOpen) {
       const rawFlag = j?.relaunch?.lastFlag || '';
-      const flag = (rawFlag && (!j?.debug || rawFlag === 'flag')) ? ` · 进程校验: ${esc(rawFlag)}` : '';
-      const swarm = j?.swarmFrames ? ` · Swarm 面板: ${j.swarmFrames}` : '';
+      const flag = (rawFlag && (!j?.debug || rawFlag === 'flag')) ? ` · ${tr('进程校验', 'Flag')}: ${esc(rawFlag)}` : '';
+      const swarm = j?.swarmFrames ? ` · ${tr('Swarm 面板', 'Swarm frames')}: ${j.swarmFrames}` : '';
       const panes = j?.panes?.length ? `<div>showing: ${j.panes.map((x) => esc(String(x).slice(0, 8))).join(', ')}</div>` : '';
       diagHtml = `
         <div class="diag-card">
           <div class="diag-head">
-            <span>连接诊断信息</span>
-            <button type="button" class="pill-btn sm err" id="btn-diag-restart" ${restartPending ? 'disabled' : ''}>${restartPending ? '重启中…' : '以调试模式重启'}</button>
+            <span>${tr('连接诊断信息', 'Connection Diagnostics')}</span>
+            <button type="button" class="pill-btn sm err" id="btn-diag-restart" ${restartPending ? 'disabled' : ''}>${restartPending ? tr('重启中…', 'Restarting…') : tr('以调试模式重启', 'Restart in debug mode')}</button>
           </div>
           <div>CDP: ${esc(j?.cdp || '—')}${swarm}${flag}</div>
           <div>language_server: ${esc(j?.ls || '—')}</div>
@@ -1966,7 +2181,7 @@
           </div>
         </div>
         <div class="btn-group">
-          <button type="button" class="pill-btn sm" id="btn-toggle-diag" style="background:color-mix(in srgb,currentColor 15%,transparent);color:inherit">${diagOpen ? '收起诊断' : '诊断'}</button>
+          <button type="button" class="pill-btn sm" id="btn-toggle-diag" style="background:color-mix(in srgb,currentColor 15%,transparent);color:inherit">${diagOpen ? tr('收起诊断', 'Hide diag') : tr('诊断', 'Diagnostics')}</button>
           ${quickUpdBtn}
         </div>
       </div>
@@ -2003,7 +2218,7 @@
 
   async function onCheckUpdateClick() {
     const btn = $('btn-check-upd');
-    if (btn) { btn.disabled = true; btn.textContent = '检查中…'; }
+    if (btn) { btn.disabled = true; btn.textContent = tr('检查中…', 'Checking…'); }
     try {
       await postJson('/api/update/check', {});
     } catch (e) {}
@@ -2013,21 +2228,21 @@
   async function onInstallUpdateClick() {
     for (const id of ['btn-install-upd', 'btn-banner-upd']) {
       const b = $(id);
-      if (b) { b.disabled = true; b.textContent = '启动更新…'; }
+      if (b) { b.disabled = true; b.textContent = tr('启动更新…', 'Starting…'); }
     }
     try {
       const res = await postJson('/api/update/install', {});
       const j = await res.json().catch(() => ({}));
-      if (!res.ok) alert(j.error || '更新失败');
+      if (!res.ok) alert(j.error || tr('更新失败', 'Update failed'));
     } catch (e) {
-      alert('更新失败：' + e.message);
+      alert(tr('更新失败：', 'Update failed: ') + e.message);
     }
     await refreshUpdateStatus();
   }
 
   async function onSyncDataClick() {
     const btn = $('btn-sync-data');
-    if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
+    if (btn) { btn.disabled = true; btn.textContent = tr('同步中…', 'Syncing…'); }
     try {
       await postJson('/api/data-sync', {});
     } catch (e) {}
@@ -2045,8 +2260,8 @@
     const dDet = $('data-sync-detail');
     if (!pSum || !dSum) return;
     if (!updateStatus) {
-      pSum.textContent = '加载版本信息中…';
-      dSum.textContent = '加载同步状态中…';
+      pSum.textContent = tr('加载版本信息中…', 'Loading version info…');
+      dSum.textContent = tr('加载同步状态中…', 'Loading sync status…');
       return;
     }
     const s = updateStatus;
@@ -2054,51 +2269,54 @@
     const inst = s.install || {};
     const ds = s.dataSync || {};
 
-    let verLine = `当前 v${esc(s.current)}`;
-    if (s.available) verLine += ` · <span class="ok">发现 v${esc(rel.latest)}</span>`;
-    else if (rel.latest) verLine += ' · 已是最新';
-    verLine += `（${fmtAgo(rel.checked_at)}检查）`;
+    let verLine = tr(`当前 v${esc(s.current)}`, `v${esc(s.current)}`);
+    if (s.available) verLine += ` · <span class="ok">${tr(`发现 v${esc(rel.latest)}`, `v${esc(rel.latest)} available`)}</span>`;
+    else if (rel.latest) verLine += tr(' · 已是最新', ' · Up to date');
+    verLine += tr(`（${fmtAgo(rel.checked_at)}检查）`, ` (checked ${fmtAgo(rel.checked_at)})`);
     pSum.innerHTML = verLine;
 
-    let btnsHtml = `<button type="button" id="btn-check-upd" class="pill-btn sm" ${s.checking || s.installing ? 'disabled' : ''}>${s.checking ? '检查中…' : '检查'}</button>`;
+    let btnsHtml = `<button type="button" id="btn-check-upd" class="pill-btn sm" ${s.checking || s.installing ? 'disabled' : ''}>${s.checking ? tr('检查中…', 'Checking…') : tr('检查', 'Check')}</button>`;
     if (s.available && s.canSelfUpdate) {
-      btnsHtml += `<button type="button" id="btn-install-upd" class="pill-btn sm pri" ${s.installing ? 'disabled' : ''}>${s.installing ? '更新中…' : '更新'}</button>`;
+      btnsHtml += `<button type="button" id="btn-install-upd" class="pill-btn sm pri" ${s.installing ? 'disabled' : ''}>${s.installing ? tr('更新中…', 'Updating…') : tr('更新', 'Update')}</button>`;
     }
     pBtns.innerHTML = btnsHtml;
 
     const pNotes = [];
     if (inst.status && inst.status !== 'idle') {
       const map = {
-        downloading: '正在下载安装包…',
-        verifying: '正在校验 SHA256SUMS…',
-        installing: '正在备份并替换插件文件…',
-        installed: `已安装 v${esc(inst.version)}，sidecar 将自动重启生效`,
-        failed: `更新失败：${esc(inst.error || '未知错误')}`,
+        downloading: tr('正在下载安装包…', 'Downloading package…'),
+        verifying: tr('正在校验 SHA256SUMS…', 'Verifying SHA256SUMS…'),
+        installing: tr('正在备份并替换插件文件…', 'Backing up and installing plugin files…'),
+        installed: tr(`已安装 v${esc(inst.version)}，sidecar 将自动重启生效`, `Installed v${esc(inst.version)}; sidecar will restart automatically`),
+        failed: tr(`更新失败：${esc(inst.error || '未知错误')}`, `Update failed: ${esc(inst.error || 'unknown error')}`),
       };
       pNotes.push(`<div class="${inst.status === 'failed' ? 'err' : 'ok'}">${map[inst.status] || esc(inst.status)}</div>`);
     }
     if (s.available && s.devCheckout) {
-      pNotes.push('<div class="bad">当前运行在开发仓库目录（含 .git），请用 git pull &amp;&amp; cargo build 更新</div>');
+      pNotes.push(`<div class="bad">${tr('当前运行在开发仓库目录（含 .git），请用 git pull &amp;&amp; cargo build 更新', 'Running from a dev checkout (.git); update with git pull &amp;&amp; cargo build')}</div>`);
     }
     if (rel.error) {
-      pNotes.push(`<div class="err">检查失败：${esc(rel.error)}</div>`);
+      pNotes.push(`<div class="err">${tr('检查失败：', 'Check failed: ')}${esc(rel.error)}</div>`);
     }
     if (rel.html_url) {
-      pNotes.push(`<div><a href="${esc(rel.html_url)}" target="_blank" rel="noreferrer">查看 GitHub Release Notes ↗</a></div>`);
+      pNotes.push(`<div><a href="${esc(rel.html_url)}" target="_blank" rel="noreferrer">${tr('查看 GitHub Release Notes ↗', 'View GitHub Release Notes ↗')}</a></div>`);
     }
     pDet.innerHTML = pNotes.join('');
     pDet.classList.toggle('hidden', pNotes.length === 0);
 
     dSum.textContent = ds.synced_at
-      ? `词典 ${ds.dict_entries} 条 · 规则 ${ds.rule_entries} 条 · ${ds.prices_models || 0} 模型 · ${fmtAgo(ds.synced_at)}同步`
-      : '尚未在线同步（当前使用内置词典与价格表）';
+      ? tr(
+          `词典 ${ds.dict_entries} 条 · 规则 ${ds.rule_entries} 条 · ${ds.prices_models || 0} 模型 · ${fmtAgo(ds.synced_at)}同步`,
+          `${ds.dict_entries} dict · ${ds.rule_entries} rules · ${ds.prices_models || 0} models · synced ${fmtAgo(ds.synced_at)}`
+        )
+      : tr('尚未在线同步（当前使用内置词典与价格表）', 'Not synced online yet (using bundled dictionary & prices)');
     if (dBtn) {
       dBtn.disabled = !!s.syncingData;
-      dBtn.textContent = s.syncingData ? '同步中…' : '同步';
+      dBtn.textContent = s.syncingData ? tr('同步中…', 'Syncing…') : tr('同步', 'Sync');
     }
     const dNotes = [];
-    if (ds.error) dNotes.push(`<div class="err">同步失败：${esc(ds.error)}</div>`);
-    if (ds.synced_at) dNotes.push(`<div>${esc(ds.source_host)} @ ${esc(ds.commit)} · 价格表 ${esc(ds.prices_updated || '—')}</div>`);
+    if (ds.error) dNotes.push(`<div class="err">${tr('同步失败：', 'Sync failed: ')}${esc(ds.error)}</div>`);
+    if (ds.synced_at) dNotes.push(`<div>${esc(ds.source_host)} @ ${esc(ds.commit)} · ${tr('价格表', 'Prices')} ${esc(ds.prices_updated || '—')}</div>`);
     dDet.innerHTML = dNotes.join('');
     dDet.classList.toggle('hidden', dNotes.length === 0);
 
@@ -2108,7 +2326,7 @@
 
   // ---------------------------------------------------------------- confirm modal & debug relaunch
   let confirmResolver = null;
-  function openConfirmModal({ title, bodyHtml, okText = '确认', cancelText = '取消', danger = false, focusCancel = true }) {
+  function openConfirmModal({ title, bodyHtml, okText = tr('确认', 'Confirm'), cancelText = tr('取消', 'Cancel'), danger = false, focusCancel = true }) {
     const modal = $('confirm-modal');
     if (!modal) return Promise.resolve(false);
     if (confirmResolver) {
@@ -2163,10 +2381,10 @@
     const btn = $('btn-restart');
     const diagBtn = $('btn-diag-restart');
     const hint = $('restart-hint');
-    if (btn) { btn.disabled = false; btn.textContent = '重启'; }
-    if (diagBtn) { diagBtn.disabled = false; diagBtn.textContent = '以调试模式重启'; }
+    if (btn) { btn.disabled = false; btn.textContent = tr('重启', 'Restart'); }
+    if (diagBtn) { diagBtn.disabled = false; diagBtn.textContent = tr('以调试模式重启', 'Restart in debug mode'); }
     if (hint) {
-      hint.textContent = message || '关闭所有窗口并附带调试端口重新打开';
+      hint.textContent = message || tr('关闭所有窗口并附带调试端口重新打开', 'Closes all windows and reopens with remote debugging enabled');
       hint.classList.toggle('err', !!isErr);
     }
   }
@@ -2187,14 +2405,14 @@
     }
 
     const bodyHtml =
-      '<div>将关闭当前所有 Antigravity 窗口，并附带 <code>--remote-debugging-port=0</code> 重新打开。对话记录会保留。</div>' +
-      (running > 0 ? `<div class="modal-warn">当前有 ${running} 个对话正在运行，重启会中断正在进行的任务。</div>` : '');
+      `<div>${tr('将关闭当前所有 Antigravity 窗口，并附带 <code>--remote-debugging-port=0</code> 重新打开。对话记录会保留。', 'This closes all Antigravity windows and reopens with <code>--remote-debugging-port=0</code>. Conversations are preserved.')}</div>` +
+      (running > 0 ? `<div class="modal-warn">${tr(`当前有 ${running} 个对话正在运行，重启会中断正在进行的任务。`, `${running} conversation(s) currently running; restarting will interrupt active tasks.`)}</div>` : '');
 
     const ok = await openConfirmModal({
-      title: '以调试模式重启 Antigravity？',
+      title: tr('以调试模式重启 Antigravity？', 'Restart Antigravity in debug mode?'),
       bodyHtml,
-      okText: '确认重启',
-      cancelText: '取消',
+      okText: tr('确认重启', 'Restart'),
+      cancelText: tr('取消', 'Cancel'),
       danger: true,
       focusCancel: running > 0,
     });
@@ -2206,22 +2424,22 @@
     restartPending = true;
     for (const id of ['btn-restart', 'btn-diag-restart']) {
       const b = $(id);
-      if (b) { b.disabled = true; b.textContent = '重启中…'; }
+      if (b) { b.disabled = true; b.textContent = tr('重启中…', 'Restarting…'); }
     }
     const hint = $('restart-hint');
     if (hint) {
       hint.classList.remove('err');
-      hint.textContent = '正在退出 Antigravity，稍后自动重新打开…';
+      hint.textContent = tr('正在退出 Antigravity，稍后自动重新打开…', 'Quitting Antigravity and reopening shortly…');
     }
     try {
       const res = await postJson('/api/restart-debug', {});
       const j = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(j.error || 'HTTP ' + res.status);
       restartTimeout = setTimeout(() => {
-        resetRestartUi('重启超时：Antigravity 未退出，请检查是否有未保存确认窗或查看 relaunch.log', true);
+        resetRestartUi(tr('重启超时：Antigravity 未退出，请检查是否有未保存确认窗或查看 relaunch.log', 'Restart timed out: Antigravity did not quit; check for unsaved dialogs or relaunch.log'), true);
       }, 20000);
     } catch (e) {
-      resetRestartUi('重启失败：' + e.message, true);
+      resetRestartUi(tr('重启失败：', 'Restart failed: ') + e.message, true);
     }
   }
 
@@ -2237,11 +2455,11 @@
       if (enBtn) {
         const zhOn = $('cfg-zh') ? $('cfg-zh').checked : !!j.uiZh;
         enBtn.disabled = !zhOn || !j.debug;
-        enBtn.textContent = j.zhPaused ? '切回中文' : '临时英文';
+        enBtn.textContent = j.zhPaused ? tr('切回中文', 'Resume ZH') : tr('临时英文', 'Pause ZH');
       }
       renderHealthBanner();
     } catch (e) {
-      if (wrap) wrap.innerHTML = `<div class="diag-card">暂时无法读取运行状态（${esc(e.message || '连接失败')}），恢复后会自动刷新</div>`;
+      if (wrap) wrap.innerHTML = `<div class="diag-card">${tr(`暂时无法读取运行状态（${esc(e.message || '连接失败')}），恢复后会自动刷新`, `Unable to read live status (${esc(e.message || 'connection failed')}); will retry automatically`)}</div>`;
     }
   }
 
@@ -2260,9 +2478,9 @@
       panelConnErr = msg;
       livePill.classList.remove('running');
       livePill.classList.add('offline');
-      liveLabel.textContent = '重连中';
+      liveLabel.textContent = tr('重连中', 'Reconnecting');
       if (connBanner) {
-        connBanner.textContent = `暂时连不上 sidecar（${msg}），正在自动重试…`;
+        connBanner.textContent = tr(`暂时连不上 sidecar（${msg}），正在自动重试…`, `Cannot reach sidecar (${msg}), retrying…`);
         connBanner.classList.remove('hidden');
       }
       return;
@@ -2277,7 +2495,7 @@
     if (last) {
       const running = !!barView(last).main.running;
       livePill.classList.toggle('running', running);
-      liveLabel.textContent = last.activity || (running ? '运行中' : '空闲');
+      liveLabel.textContent = last.activity || (running ? tr('运行中', 'Running') : tr('空闲', 'Idle'));
     }
     if (activeTab === 'settings') updateLiveStatus();
   }
@@ -2332,25 +2550,25 @@
       if (text === lastJson) return;
       lastJson = text;
       const p = JSON.parse(text);
-      if (!p.id) { syncTabTitle(null); renderEmpty(p.error || '还没有对话'); return; }
+      const prevLang = curLang;
       const prevHideAcct = last ? !!last.hideAccountInfo : null;
+      const nextLang = effectiveLang(p);
+      const langChanged = nextLang !== prevLang;
+      if (!p.id) {
+        last = p;
+        if (langChanged) syncStaticLang();
+        syncTabTitle(null);
+        renderEmpty(p.error || tr('还没有对话', 'No conversations yet'));
+        return;
+      }
       last = p;
+      if (langChanged) syncStaticLang();
       const hideAcctChanged = prevHideAcct !== null && prevHideAcct !== !!p.hideAccountInfo;
 
-      const recents = p.recent || [];
-      const hostEntry = hostConvId ? recents.find((c) => c.id === hostConvId) : recents[0];
-      const autoLabel = (hostConvId ? '当前窗格 · ' : '自动 · ') + (hostEntry?.title || recents[0]?.title || '');
-      convSelect.innerHTML = `<option value="${esc(hostConvId)}" ${selectedConvId === hostConvId ? 'selected' : ''}>${esc(autoLabel)}</option>` +
-        recents.filter((c) => c.id !== hostConvId).map((c) =>
-          `<option value="${esc(c.id)}" ${c.id === selectedConvId ? 'selected' : ''}>${esc(c.title)}</option>`).join('');
-
-      const running = !!barView(p).main.running;
-      livePill.classList.toggle('running', running);
-      liveLabel.textContent = p.activity || (running ? '运行中' : '空闲');
-
+      syncHeaderDynamic(p);
       renderStrip(p);
       syncTabTitle(p);
-      renderPanels(p, false);
+      renderPanels(p, langChanged);
       if (hideAcctChanged) {
         if (activeTab === 'usage') {
           if (usageData) renderUsage();
@@ -2360,7 +2578,7 @@
         }
       }
     } catch (err) {
-      setConnError(err?.message || '连接中断');
+      setConnError(err?.message || tr('连接中断', 'Connection lost'));
       console.error('statusline poll failed:', err);
     }
   }

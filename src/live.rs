@@ -1261,6 +1261,9 @@ impl Engine {
         for g in self.quota["groups"].as_array().into_iter().flatten() {
             let name = g["displayName"].as_str().unwrap_or("");
             for b in g["buckets"].as_array().into_iter().flatten() {
+                if b["disabled"].as_bool() == Some(true) {
+                    continue;
+                }
                 let window = b["window"].as_str().unwrap_or("");
                 let Some(rem) = b["remainingFraction"].as_f64() else { continue };
                 let reset_ms = b["resetTime"].as_str().and_then(parse_ts).unwrap_or(0);
@@ -2028,5 +2031,64 @@ mod tests {
             payload.today,
             expected_today
         );
+    }
+
+    #[test]
+    fn quota_skips_disabled_buckets_and_parses_banked_resets() {
+        let mut eng = Engine::new(LsClient::new("127.0.0.1:9", "", false));
+        eng.quota = json!({
+            "groups": [{
+                "displayName": "Gemini Models",
+                "description": "Gemini 4 Neon",
+                "buckets": [
+                    { "bucketId": "b-5h", "window": "5h", "remainingFraction": 0.4, "resetTime": "2026-12-09T05:00:00Z" },
+                    { "bucketId": "b-off", "window": "weekly", "remainingFraction": 1.0, "disabled": true }
+                ]
+            }],
+            "bankedResets": [
+                {
+                    "resetId": "r-late",
+                    "displayLabel": "Bonus reset",
+                    "expireTime": "2027-01-15T00:00:00Z",
+                    "claimable": false,
+                    "ineligibleReason": "USAGE_BELOW_THRESHOLD",
+                    "remainingCount": 1,
+                    "bucketIds": ["b-5h"]
+                },
+                {
+                    "resetId": "r-empty",
+                    "remainingCount": 0,
+                    "claimable": false
+                },
+                {
+                    "resetId": "r-soon",
+                    "expireTime": "2026-12-20T00:00:00Z",
+                    "claimable": true,
+                    "remainingCount": 2,
+                    "bucketIds": ["b-5h"]
+                }
+            ]
+        });
+        let samples = eng.quota_bucket_samples();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].window, "5h");
+
+        let clock = test_support::clock();
+        let cfg = test_support::view_config();
+        let payload = eng.build_payload(&HashSet::new(), &cfg, None, clock);
+        assert_eq!(payload.quota_groups.len(), 1);
+        assert_eq!(payload.quota_groups[0].buckets.len(), 1);
+        assert_eq!(payload.quota_groups[0].buckets[0].bucket_id.as_deref(), Some("b-5h"));
+
+        assert_eq!(payload.banked_resets.len(), 2);
+        assert_eq!(payload.banked_resets[0].label, "Gemini quota reset");
+        assert_eq!(payload.banked_resets[0].remaining_count, 2);
+        assert!(payload.banked_resets[0].claimable);
+        assert_eq!(payload.banked_resets[0].ineligible_reason, None);
+        assert_eq!(payload.banked_resets[1].label, "Bonus reset");
+        assert_eq!(payload.banked_resets[1].remaining_count, 1);
+        assert!(!payload.banked_resets[1].claimable);
+        assert_eq!(payload.banked_resets[1].ineligible_reason.as_deref(), Some("usage_below_threshold"));
+        assert!(payload.banked_resets[0].expire_ms < payload.banked_resets[1].expire_ms);
     }
 }

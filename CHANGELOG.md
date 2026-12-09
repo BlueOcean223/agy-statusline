@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+### 新增 (Added)
+- **右侧面板与状态栏悬停提示中英文切换（`panel_lang`）**：在 `Settings → 语言与调试启动` 新增「面板与状态栏提示语言」选项（`中文` / `English` / `跟随汉化`，默认保持 `中文`），即时切换整个右侧面板 5 个标签页及状态栏悬停提示语言并持久化至 `config.toml`。
+- **AI Credits 余额展示**：直接解析 `GetUserStatus` 返回的 `userTier.availableCredits`（零额外 RPC），有余额数据时在 `Overview` 额度卡片与 `Usage` 顶部账号栏展示可用点数及起用阈值状态。
+- **右侧辅助栏工具栏快捷入口与设置开关（`toolbar_shortcut`）**：在 `sidecars/statusline/sidecar.json` 中启用 `show_in_toolbar: true`，支持在 Antigravity 2.38+ 右上角标题栏一键开关 Statusline 侧边面板；并在 `Settings → 输入框状态栏` 提供「标题栏右上角快捷图标」即时显隐开关（持久化至 `config.toml`、默认开启，关闭时通过本地调试端口在全部窗口实时隐藏，不修改插件清单文件）。
+
+### 改进与修复 (Fixed & Improved)
+- **适配 Antigravity 2.39.0：同步 `preload.js`、引导式模型选择防误报、储备重置展示与中文词典升级**：
+  - **同步 2.39.0 官方 `web/preload.js`**：跟进宿主快捷键同步（`host-keybindings-change` 自动拦截匹配的宿主快捷键，避免侧边面板 iframe 与主窗口重复触发快捷键），以及新增的 `window.sidecar.ui.closeConversation()`、`addArtifactComment` 的 `id`/`fallbackConversationId`、`replaceArtifactComment()` 与 `onArtifactCommentRemoved()`。
+  - **兼容引导式模型选择（Guided Model Selection）与 `XHigh`/`Extra` 推理强度**：`modelMismatch` 放行 Gemini 与 Claude 的标准思考强度后缀（`low`/`medium`/`high`/`xhigh`/`max`/`minimal`/`thinking` 及 `(Extra)` ↔ `-xhigh`），避免开启 2.39.0「引导式模型选择」隐藏界面思考等级后出现误报黄字，同时继续捕获真实的灰测或静默模型替换（如 `gemini-3.8-flash-n`）。
+  - **适配 `RetrieveUserQuotaSummary` 禁用桶与储备重置（`bankedResets`）**：跳过 `disabled: true` 额度桶，防止已禁用配额被误计入或展示为 `0%`；解析 `bankedResets` 并在有可用储备重置时，于右侧面板 `Overview` 额度卡与状态栏额度悬停提示中展示剩余次数、最近到期时间与可用状态。
+  - **在线同步合并内置正则规则与 2.39.0 中文词典升级**：修复开启在线同步时远程 `zh-CN.rules.json` 覆盖本地新增正则规则的问题（改为与内置规则合并，远程优先、保留本地独有规则）；内置 `i18n/zh-CN.json` 合并上游 `agy-zh-pack`（`3ca00c8`）并增补 Antigravity 2.39.0 新文案至 4,125 条，`i18n/zh-CN.rules.json` 增至 159 条（覆盖对话延后处理 Snooze、收件箱“处理中”分区/自动解决/自动置顶、已有会话路由匹配、引导式模型选择、套餐与组织按量/预付额度、储备重置弹窗、智能体表情动画、语音听写语言、消息引用与分支对话、插件面板错误提示及 Swarm 新文案）；`i18n/translator.js` 升级至 v15，新增 `banked-resets-count` 语境覆盖。
+- **修复瞬态额度抖动误计「提前重置」与假周期（参考 `agy-zh-pack` `d465d39` / issue #7）**：后端短暂返回 0% 兜底周期随即恢复原周期时，自动撤销跨日/同日的假提前重置标记、假完结周期、零消耗过渡分段及异常采样点，避免周额度预测与每日明细出现误报的 `↺` 重置图标。
+- **SSH 远程窗口 CDP 隔离（适配 Antigravity 2.38+ 远程会话）**：通过官方 `window.sshRemote?.kind === 'ssh'` 识别远程 SSH 窗口，跳过本地输入框状态栏注入并阻止将远程 `cascadeId` 上报给本地 sidecar，同时保留该窗口的中文界面翻译功能。
+- **细化翻译器用户自定义内容排除名单（`USER_NAMED`）**：将 SSH 机器名（`conversation-hover-card-machine-name`）、凭据卡片主机名（`chat-credential-card-hosts`）与自定义智能体名称（`agent-selector-label` / `agent-selector-option`）纳入跳过列表，防止误译用户命名；同时在 `agent-selector-*` 内通过精准语境白名单保留内置固定文案（`Main Agent` / `Getting scripts...` / `New Agent Script`）的中文翻译。
+
 ## [v0.5.4] - 2026-12-04
 
 ### 改进与修复 (Fixed & Improved)

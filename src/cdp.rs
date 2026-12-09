@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 
 const BAR_JS: &str = include_str!("../web/bar.js");
-// Chinese UI from agy-zh-pack (MIT, see i18n/LICENSE): translator v14 with detached-node guard,
+// Chinese UI from agy-zh-pack (MIT, see i18n/LICENSE): translator v15 with detached-node guard,
 // scoped context overrides, sentence fallback, temporary English toggle, and per-frame options.
 const I18N_TRANSLATOR: &str = include_str!("../i18n/translator.js");
 const I18N_DICT: &str = include_str!("../i18n/zh-CN.json");
@@ -334,7 +334,7 @@ impl Page {
     }
 }
 
-/// Handles `window.__agyZhAsk(...)` calls from translator v12 (e.g. Ctrl+Alt+E temporary English toggle).
+/// Handles `window.__agyZhAsk(...)` calls from translator v15 (e.g. Ctrl+Alt+E temporary English toggle).
 fn handle_ask_binding(origin_id: &str, payload: &str, shared: &SharedRef) {
     let Ok(v) = serde_json::from_str::<Value>(payload) else { return };
     if v["t"].as_str() == Some("english") {
@@ -364,6 +364,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
     }
 
     let mut pushed_rev = 0u64;
+    let mut is_remote = false;
     let mut poll_id: Option<u64> = None;
     let mut zh_applied: Option<bool> = None;
     let mut zh_rev = u64::MAX;
@@ -411,23 +412,32 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                 if poll_id.is_some() && v["id"].as_u64() == poll_id {
                     poll_id = None;
                     let r = &v["result"]["result"]["value"];
-                    let panes: Vec<String> = r["panes"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect();
-                    let changed = shared
-                        .0
-                        .lock()
-                        .map(|mut s| s.panes.insert(id.to_string(), panes.clone()).as_ref() != Some(&panes))
-                        .unwrap_or(false);
-                    if changed {
-                        wake(shared);
-                    }
-                    // A reloaded page (or one not injected yet) has no data: push again.
-                    if r["hasData"] != true {
-                        pushed_rev = 0;
+                    if r["remote"] == true {
+                        is_remote = true;
+                        let removed = shared.0.lock().ok().and_then(|mut s| s.panes.remove(id)).is_some();
+                        if removed {
+                            wake(shared);
+                        }
+                    } else {
+                        is_remote = false;
+                        let panes: Vec<String> = r["panes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect();
+                        let changed = shared
+                            .0
+                            .lock()
+                            .map(|mut s| s.panes.insert(id.to_string(), panes.clone()).as_ref() != Some(&panes))
+                            .unwrap_or(false);
+                        if changed {
+                            wake(shared);
+                        }
+                        // A reloaded page (or one not injected yet) has no data: push again.
+                        if r["hasData"] != true {
+                            pushed_rev = 0;
+                        }
                     }
                 }
             }
@@ -477,7 +487,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                 if let Some(old) = zh_old_script.take() {
                     page.send("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": old }))?;
                 }
-                // Translator v12 remembers original English strings in WeakMaps: updating with
+                // Translator v15 remembers original English strings in WeakMaps: updating with
                 // empty dict/rules restores all translated text immediately before disconnecting.
                 page.send("Runtime.evaluate", json!({ "expression": disable_i18n_expr() }))?;
                 zh_pause_rev = pause_rev;
@@ -489,14 +499,14 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                 page.send("Runtime.evaluate", json!({ "expression": pause_i18n_expr(paused, pause_quiet) }))?;
             }
         }
-        if rev != pushed_rev && !payload.is_empty() {
+        if !is_remote && rev != pushed_rev && !payload.is_empty() {
             page.push(&payload)?;
             pushed_rev = rev;
         }
     }
 }
 
-/// Injects translator v12 with Swarm-specific exclude/allow/rules into `plugin://swarm--` iframes.
+/// Injects translator v15 with Swarm-specific exclude/allow/rules into `plugin://swarm--` iframes.
 fn run_swarm_frame(id: &str, ws_url: &str, shared: &SharedRef) -> Result<(), String> {
     let ws = connect_ws(ws_url, Duration::from_millis(300))?;
     let mut page = Page { ws, seq: 0 };

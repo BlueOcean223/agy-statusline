@@ -14,7 +14,8 @@
       {
         "path": "/",
         "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-        "title": "Statusline"
+        "title": "Statusline",
+        "show_in_toolbar": true
       }
     ]
   }
