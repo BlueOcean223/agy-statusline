@@ -264,6 +264,7 @@ pub(super) fn view_fixture() -> (Engine, ViewIds) {
         key: "1a2b3c4d".into(),
         masked: "ab***12@example.com".into(),
         tier: "Google AI Ultra".into(),
+        ..Default::default()
     });
     e.git.insert(
         ws.into(),

@@ -16,8 +16,8 @@ use crate::miss::{MissInfo, MissSummary, miss_scan};
 use crate::pricing::{DayCost, Pricer, day_sum};
 use crate::quota::QuotaKind;
 pub use crate::quota::{
-    CycleRecord, DayQuotaRec, QuotaBucketSample, QuotaSamplePoint, QuotaSamples, ResetEvent, note_cycle_end,
-    note_quota, note_reset_event, r4, replay_from_samples, same_period,
+    CycleRecord, DayQuotaRec, QuotaBucketSample, QuotaSamplePoint, QuotaSamples, ResetEvent, drop_blip_samples,
+    note_quota, r4, record_reset, replay_from_samples, same_period,
 };
 use crate::transcript::{read_annotation, scan_step_markers};
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,12 @@ pub struct AccountInfo {
     pub masked: String,
     /// Subscription tier name, e.g. `Google AI Ultra`.
     pub tier: String,
+    /// Available Google AI Credits from `GetUserStatus` (`userTier.availableCredits`), if reported.
+    #[serde(rename = "aiCredits", default, skip_serializing_if = "Option::is_none")]
+    pub ai_credits: Option<i64>,
+    /// Minimum AI Credits threshold required before credits can be spent, if reported.
+    #[serde(rename = "aiCreditsMin", default, skip_serializing_if = "Option::is_none")]
+    pub ai_credits_min: Option<i64>,
 }
 
 pub fn mask_email(email: &str) -> String {
@@ -74,6 +80,30 @@ pub fn fnv1a_hex(s: &str) -> String {
     format!("{h:08x}")
 }
 
+fn parse_json_i64(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok())).or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+fn parse_ai_credits(user_tier: &Value) -> (Option<i64>, Option<i64>) {
+    let Some(list) = user_tier["availableCredits"].as_array() else {
+        return (None, None);
+    };
+    let pick = list
+        .iter()
+        .find(|c| {
+            c["creditType"].as_i64() == Some(1)
+                || c["creditType"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("GOOGLE_ONE_AI"))
+        })
+        .or_else(|| list.iter().find(|c| parse_json_i64(&c["creditAmount"]).is_some()));
+    let Some(entry) = pick else {
+        return (None, None);
+    };
+    let amount = parse_json_i64(&entry["creditAmount"]);
+    let min = parse_json_i64(&entry["minimumCreditAmountForUsage"])
+        .or_else(|| parse_json_i64(&entry["minimumUsableCreditAmount"]));
+    (amount, min)
+}
+
 pub fn account_from_user_status(v: &Value) -> Option<AccountInfo> {
     let u = &v["userStatus"];
     let email = u["email"].as_str()?.trim();
@@ -81,7 +111,14 @@ pub fn account_from_user_status(v: &Value) -> Option<AccountInfo> {
         return None;
     }
     let tier = u["userTier"]["name"].as_str().unwrap_or("").chars().take(60).collect();
-    Some(AccountInfo { key: fnv1a_hex(&email.to_lowercase()), masked: mask_email(email), tier })
+    let (ai_credits, ai_credits_min) = parse_ai_credits(&u["userTier"]);
+    Some(AccountInfo {
+        key: fnv1a_hex(&email.to_lowercase()),
+        masked: mask_email(email),
+        tier,
+        ai_credits,
+        ai_credits_min,
+    })
 }
 
 pub fn quota_group_id(display_name: &str, window: &str) -> String {
@@ -215,8 +252,7 @@ pub fn maybe_replay_samples(h: &mut UsageHistory, samples: &QuotaSamples) -> boo
             |ms| LocalDay::of(ms).key(),
             |d| LocalDay::parse(d).map_or(0, |d| d.start_ms()),
             |acct_key, b, at_ms, ev| {
-                note_reset_event(&mut resets, acct_key, b, at_ms, ev);
-                note_cycle_end(&mut cycles, acct_key, b, at_ms, ev);
+                record_reset(&mut resets, &mut cycles, acct_key, b, at_ms, ev);
             },
         );
         for (d, qa) in days_qa {
@@ -378,6 +414,7 @@ pub fn update_today(
         let mut new_resets = h.resets.clone();
         let mut new_cycles = h.cycles.clone();
         let mut events_changed = false;
+        let mut revoked_blips: Vec<(String, i64)> = Vec::new();
         {
             let day_mut = h.days.entry(today.to_string()).or_default();
             let qa = day_mut.qa.entry(a.key.clone()).or_default();
@@ -389,11 +426,12 @@ pub fn update_today(
                 |bid| prev_map.get(bid).cloned(),
                 at,
                 |b, ev| {
-                    if note_reset_event(&mut new_resets, &a.key, b, at, &ev) {
+                    let out = record_reset(&mut new_resets, &mut new_cycles, &a.key, b, at, &ev);
+                    if out.changed {
                         events_changed = true;
                     }
-                    if note_cycle_end(&mut new_cycles, &a.key, b, at, &ev) {
-                        events_changed = true;
+                    if out.undone {
+                        revoked_blips.push((b.id.clone(), ev.was_reset_ms));
                     }
                 },
             );
@@ -406,6 +444,11 @@ pub fn update_today(
             h.resets = new_resets;
             h.cycles = new_cycles;
             hist_dirty = true;
+        }
+        for (bid, was_reset_ms) in revoked_blips {
+            if drop_blip_samples(samples, &a.key, &bid, was_reset_ms) > 0 {
+                samp_dirty = true;
+            }
         }
 
         if quota_at_ms > 0 {
@@ -2231,5 +2274,42 @@ mod tests {
         assert_eq!(conv_calls(&h.days["2026-11-30"].by_conv["normal"]), 10);
         assert_eq!(conv_calls(&h.days["2026-11-30"].by_conv["btw"]), 1);
         assert_eq!(conv_calls(&h.days["2026-11-30"].raw), 11);
+    }
+
+    #[test]
+    fn account_from_user_status_parses_ai_credits() {
+        let v = json!({
+            "userStatus": {
+                "email": "alice.smith@example.com",
+                "userTier": {
+                    "name": "Google AI Ultra",
+                    "availableCredits": [
+                        {
+                            "creditType": "GOOGLE_ONE_AI",
+                            "creditAmount": "1250",
+                            "minimumCreditAmountForUsage": "50"
+                        }
+                    ]
+                }
+            }
+        });
+        let acct = account_from_user_status(&v).expect("account");
+        assert_eq!(acct.tier, "Google AI Ultra");
+        assert_eq!(acct.ai_credits, Some(1250));
+        assert_eq!(acct.ai_credits_min, Some(50));
+
+        // Numeric creditType=1 and missing credits also handled cleanly.
+        let v2 = json!({
+            "userStatus": {
+                "email": "bob@example.com",
+                "userTier": {
+                    "name": "Google AI Pro",
+                    "availableCredits": [{ "creditType": 1, "creditAmount": 300 }]
+                }
+            }
+        });
+        let acct2 = account_from_user_status(&v2).expect("account2");
+        assert_eq!(acct2.ai_credits, Some(300));
+        assert_eq!(acct2.ai_credits_min, None);
     }
 }

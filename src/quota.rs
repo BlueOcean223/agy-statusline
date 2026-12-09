@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, HashMap};
 
 pub const QUOTA_SEGS: usize = 8;
 pub const WEEK_MS: i64 = 7 * 86_400_000;
+/// Threshold below which a transient period's usage is treated as a server glitch ("blip")
+/// when readings flip back to the previous period (matching upstream `agy-zh-pack` issue #7).
+pub const BLIP_USE: f64 = 1e-3;
 
 pub fn r4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
@@ -94,6 +97,18 @@ pub struct PeriodTransition {
     pub after_ms: i64,
     pub early: bool,
     pub back: bool,
+    /// True when flipping back to an earlier period after the departed period saw < `BLIP_USE` usage
+    /// (transient server fallback glitch); callers should revoke the spurious early reset & cycle record.
+    pub blip: bool,
+}
+
+/// Outcome of [`record_reset`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResetOutcome {
+    /// True when a prior spurious early-reset/cycle record was revoked after a glitch flip-back.
+    pub undone: bool,
+    /// True when `resets` or `cycles` was mutated.
+    pub changed: bool,
 }
 
 /// Recorded early weekly quota reset (Google reset the bucket >1h ahead of schedule).
@@ -154,6 +169,21 @@ pub fn note_quota<F, R>(
                         if same_period(p.reset_ms, b.reset_ms) {
                             p.last
                         } else if let Some(back) = p.segments.iter().find(|x| same_period(x.reset_ms, b.reset_ms)) {
+                            // Cross-day flip-back from a zero-usage glitch period at the end of yesterday.
+                            let prev_cur = QuotaSegment { reset_ms: p.reset_ms, start: p.start, last: p.last };
+                            if prev_cur.delta() < BLIP_USE {
+                                on_reset(
+                                    b,
+                                    PeriodTransition {
+                                        was_reset_ms: p.reset_ms,
+                                        from_used: p.last,
+                                        after_ms: p.last_at_ms,
+                                        early: false,
+                                        back: true,
+                                        blip: true,
+                                    },
+                                );
+                            }
                             back.last
                         } else {
                             on_reset(
@@ -164,6 +194,7 @@ pub fn note_quota<F, R>(
                                     after_ms: p.last_at_ms,
                                     early: is_early_reset(p.reset_ms, p.last, at_ms),
                                     back: false,
+                                    blip: false,
                                 },
                             );
                             0.0
@@ -203,8 +234,13 @@ pub fn note_quota<F, R>(
                     let cur = QuotaSegment { reset_ms: q.reset_ms, start: q.start, last: q.last };
                     if let Some(idx) = q.segments.iter().position(|x| same_period(x.reset_ms, b.reset_ms)) {
                         // Reading flipped back to an earlier segment from today: resume it instead of double-counting.
+                        // If the departed segment had virtually no usage (< BLIP_USE), treat it as a server glitch
+                        // and drop it rather than keeping a zero-usage segment.
                         let back = q.segments.remove(idx);
-                        q.segments.push(cur.clone());
+                        let blip = cur.delta() < BLIP_USE;
+                        if !blip {
+                            q.segments.push(cur.clone());
+                        }
                         q.start = back.start;
                         on_reset(
                             b,
@@ -214,6 +250,7 @@ pub fn note_quota<F, R>(
                                 after_ms: q.last_at_ms,
                                 early: false,
                                 back: true,
+                                blip,
                             },
                         );
                     } else {
@@ -227,6 +264,7 @@ pub fn note_quota<F, R>(
                                 after_ms: q.last_at_ms,
                                 early: is_early_reset(cur.reset_ms, cur.last, at_ms),
                                 back: false,
+                                blip: false,
                             },
                         );
                     }
@@ -325,6 +363,53 @@ pub fn note_cycle_end(
         early: ev.early,
     });
     true
+}
+
+/// Revokes the most recent early-reset event recorded for `b`'s restored period (`b.reset_ms`).
+pub fn revoke_reset_event(list: &mut Vec<ResetEvent>, acct_key: &str, b: &QuotaBucketSample) -> Option<ResetEvent> {
+    let idx = list
+        .iter()
+        .rposition(|e| e.acct_key == acct_key && e.bucket_id == b.id && same_period(e.was_reset_ms, b.reset_ms))?;
+    Some(list.remove(idx))
+}
+
+/// Revokes the most recent ended-cycle record recorded for `b`'s restored period (`b.reset_ms`).
+pub fn revoke_cycle_end(list: &mut Vec<CycleRecord>, acct_key: &str, b: &QuotaBucketSample) -> Option<CycleRecord> {
+    let idx = list.iter().rposition(|e| {
+        e.acct_key == acct_key && e.bucket_id == b.id && same_period(e.start_ms + WEEK_MS, b.reset_ms)
+    })?;
+    Some(list.remove(idx))
+}
+
+/// Records a period transition or revokes a spurious one when `ev.blip` signals a glitch flip-back.
+pub fn record_reset(
+    resets: &mut Vec<ResetEvent>,
+    cycles: &mut Vec<CycleRecord>,
+    acct_key: &str,
+    b: &QuotaBucketSample,
+    at_ms: i64,
+    ev: &PeriodTransition,
+) -> ResetOutcome {
+    if ev.blip {
+        let rev_ev = revoke_reset_event(resets, acct_key, b).is_some();
+        let rev_cy = revoke_cycle_end(cycles, acct_key, b).is_some();
+        if rev_ev || rev_cy {
+            return ResetOutcome { undone: true, changed: true };
+        }
+    }
+    let r = note_reset_event(resets, acct_key, b, at_ms, ev);
+    let c = note_cycle_end(cycles, acct_key, b, at_ms, ev);
+    ResetOutcome { undone: false, changed: r || c }
+}
+
+/// Drops near-zero (`< BLIP_USE`) samples recorded during a revoked glitch period `was_reset_ms`.
+pub fn drop_blip_samples(samples: &mut QuotaSamples, acct_key: &str, bucket_id: &str, was_reset_ms: i64) -> usize {
+    let Some(list) = samples.by_acct.get_mut(acct_key) else {
+        return 0;
+    };
+    let before = list.len();
+    list.retain(|p| !(p.bucket_id == bucket_id && p.used < BLIP_USE && same_period(p.reset_ms, was_reset_ms)));
+    before - list.len()
 }
 
 /// Replays fine-grained weekly samples through the segmented algorithm for days whose samples
@@ -553,6 +638,7 @@ mod tests {
     fn oscillating_early_reset_counts_both_segments_once() {
         let mut qs = HashMap::new();
         let mut evs = Vec::new();
+        let mut cyc = Vec::new();
         let prev = DayQuotaRec {
             reset_ms: ts("2026-11-29T09:41:21"),
             last: 0.0721,
@@ -577,7 +663,7 @@ mod tests {
                 |_| Some(prev.clone()),
                 at,
                 |b, e| {
-                    note_reset_event(&mut evs, "k", b, at, &e);
+                    record_reset(&mut evs, &mut cyc, "k", b, at, &e);
                 },
             );
         };
@@ -600,10 +686,121 @@ mod tests {
         assert!(near(q.used, 0.0735), "used = {}, expected 0.0735", q.used);
         assert_eq!(evs.len(), 1);
         assert!(near(evs[0].from_used, 0.0849));
-        assert_eq!(evs[0].flips, 1);
-        assert_eq!(evs[0].at_ms, ts("2026-11-24T04:08:30"));
-        assert_eq!(evs[0].after_ms, ts("2026-11-24T04:05:39"));
+        // The transient 04:08 reset was revoked on flip-back, then recorded fresh when 04:19 stuck.
+        assert_eq!(evs[0].flips, 0);
+        assert_eq!(evs[0].at_ms, ts("2026-11-24T04:19:54"));
+        assert_eq!(evs[0].after_ms, ts("2026-11-24T04:14:12"));
         assert_eq!(evs[0].was_reset_ms, ts("2026-11-29T09:41:21"));
+        assert_eq!(cyc.len(), 1);
+    }
+
+    #[test]
+    fn transient_quota_blip_revokes_spurious_reset_cycle_and_samples() {
+        let r_old = ts("2026-12-04T09:35:22");
+        let r_fake = ts("2026-12-08T11:25:12");
+        let mut qs = HashMap::new();
+        let mut resets = Vec::new();
+        let mut cycles = Vec::new();
+        let mut samples = QuotaSamples { v: 1, by_acct: HashMap::new() };
+        let mut undone_count = 0usize;
+
+        let readings = [
+            (ts("2026-12-01T11:25:10"), 0.4620, r_old),
+            (ts("2026-12-01T11:28:01"), 0.0, r_fake),
+            (ts("2026-12-01T11:30:52"), 0.0, r_fake),
+            (ts("2026-12-01T11:33:43"), 0.4756, r_old),
+        ];
+        for (at, used, reset) in readings {
+            let b = QuotaBucketSample {
+                id: "gemini-weekly".into(),
+                name: "G".into(),
+                window: "weekly".into(),
+                used,
+                reset_ms: reset,
+            };
+            note_quota(
+                &mut qs,
+                std::slice::from_ref(&b),
+                |_| None,
+                at,
+                |b, ev| {
+                    let res = record_reset(&mut resets, &mut cycles, "k", b, at, &ev);
+                    if res.undone {
+                        undone_count += 1;
+                        drop_blip_samples(&mut samples, "k", &b.id, ev.was_reset_ms);
+                    }
+                },
+            );
+            samples.by_acct.entry("k".into()).or_default().push(QuotaSamplePoint {
+                at_ms: at,
+                bucket_id: "gemini-weekly".into(),
+                used: r4(used),
+                reset_ms: reset,
+            });
+        }
+
+        let q = &qs["gemini-weekly"];
+        assert_eq!(undone_count, 1);
+        assert!(resets.is_empty(), "spurious early reset must be revoked");
+        assert!(cycles.is_empty(), "spurious cycle record must be revoked");
+        assert!(q.segments.is_empty(), "no zero-usage segment left behind");
+        assert!(near(q.used, 0.0136), "used = {}, expected 0.0136", q.used);
+        assert_eq!(q.reset_ms, r_old);
+        assert_eq!(samples.by_acct["k"].len(), 2, "0% glitch samples must be dropped");
+
+        // Cross-day blip recovery: yesterday ended on a 0% fake period and today flips back.
+        let mut day2_qs = HashMap::new();
+        let mut day2_resets = vec![ResetEvent {
+            acct_key: "k".into(),
+            bucket_id: "gemini-weekly".into(),
+            name: "G".into(),
+            window: "weekly".into(),
+            at_ms: ts("2026-12-01T23:58:00"),
+            after_ms: ts("2026-12-01T23:55:00"),
+            from_used: 0.48,
+            was_reset_ms: r_old,
+            flips: 0,
+        }];
+        let mut day2_cycles = vec![CycleRecord {
+            acct_key: "k".into(),
+            bucket_id: "gemini-weekly".into(),
+            name: "G".into(),
+            start_ms: r_old - WEEK_MS,
+            end_ms: ts("2026-12-01T23:58:00"),
+            used: 0.48,
+            early: true,
+        }];
+        let yest = DayQuotaRec {
+            name: "G".into(),
+            window: "weekly".into(),
+            start: 0.0,
+            last: 0.0,
+            reset_ms: r_fake,
+            last_at_ms: ts("2026-12-01T23:58:00"),
+            segments: vec![QuotaSegment { reset_ms: r_old, start: 0.40, last: 0.48 }],
+            segmented: true,
+            ..Default::default()
+        };
+        let b2 = QuotaBucketSample {
+            id: "gemini-weekly".into(),
+            name: "G".into(),
+            window: "weekly".into(),
+            used: 0.49,
+            reset_ms: r_old,
+        };
+        note_quota(
+            &mut day2_qs,
+            &[b2],
+            |_| Some(yest.clone()),
+            ts("2026-12-02T00:02:00"),
+            |b, ev| {
+                let res = record_reset(&mut day2_resets, &mut day2_cycles, "k", b, ts("2026-12-02T00:02:00"), &ev);
+                assert!(res.undone);
+            },
+        );
+        assert!(day2_resets.is_empty());
+        assert!(day2_cycles.is_empty());
+        assert!(near(day2_qs["gemini-weekly"].used, 0.01));
     }
 
     #[test]
