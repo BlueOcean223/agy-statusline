@@ -40,6 +40,7 @@ const DATA_MIRRORS: &[&str] = &[
 ];
 
 const BUNDLED_DICT: &str = include_str!("../i18n/zh-CN.json");
+const BUNDLED_RULES: &str = include_str!("../i18n/zh-CN.rules.json");
 
 // ---------------------------------------------------------------- persisted status
 
@@ -670,6 +671,19 @@ fn merge_dict_with_bundled(remote: &BTreeMap<String, String>) -> Result<String, 
     serde_json::to_string(&base).map_err(|e| e.to_string())
 }
 
+fn merge_rules_with_bundled(remote: &[(String, String)]) -> Result<String, String> {
+    let bundled: Vec<(String, String)> =
+        serde_json::from_str(BUNDLED_RULES).map_err(|e| format!("bundled rules: {e}"))?;
+    let mut merged: Vec<(String, String)> = remote.to_vec();
+    let seen: std::collections::HashSet<&str> = remote.iter().map(|(p, _)| p.as_str()).collect();
+    for pair in bundled {
+        if !seen.contains(pair.0.as_str()) {
+            merged.push(pair);
+        }
+    }
+    serde_json::to_string(&merged).map_err(|e| e.to_string())
+}
+
 /// Applies cached remote dict/rules/prices (or clears them when `online_data_sync` is disabled).
 pub fn apply_remote_cache_to_shared(plugin_data: &Path, shared: &SharedRef, enabled: bool) {
     if !enabled {
@@ -696,7 +710,7 @@ pub fn apply_remote_cache_to_shared(plugin_data: &Path, shared: &SharedRef, enab
     let rules_json = fs::read_to_string(remote_dir.join("zh-CN.rules.json"))
         .ok()
         .and_then(|t| validate_rules(&t).ok())
-        .and_then(|r| serde_json::to_string(&r).ok());
+        .and_then(|r| merge_rules_with_bundled(&r).ok());
 
     if let Ok(mut s) = shared.0.lock() {
         let i18n_changed = s.i18n_dict != dict_json || s.i18n_rules != rules_json;
@@ -950,9 +964,26 @@ mod tests {
     fn bundled_i18n_dict_and_rules_are_valid() {
         let dict = validate_dict(BUNDLED_DICT).expect("bundled dict should be valid");
         assert!(dict.len() >= MIN_DICT_ENTRIES);
-        let raw_rules: Vec<(String, String)> =
-            serde_json::from_str(include_str!("../i18n/zh-CN.rules.json")).expect("bundled rules JSON");
-        let valid_rules = validate_rules(include_str!("../i18n/zh-CN.rules.json")).expect("bundled rules valid");
+        let raw_rules: Vec<(String, String)> = serde_json::from_str(BUNDLED_RULES).expect("bundled rules JSON");
+        let valid_rules = validate_rules(BUNDLED_RULES).expect("bundled rules valid");
         assert_eq!(valid_rules.len(), raw_rules.len(), "every bundled regex rule should compile");
+    }
+
+    #[test]
+    fn merge_rules_preserves_bundled_and_prefers_remote() {
+        let remote = vec![
+            ("^Remote only (\\d+)$".to_string(), "远程 $1".to_string()),
+            ("^(\\d+) cookies?$".to_string(), "远程覆盖 $1".to_string()),
+        ];
+        let merged_json = merge_rules_with_bundled(&remote).expect("merge rules");
+        let merged: Vec<(String, String)> = serde_json::from_str(&merged_json).expect("parse merged");
+        assert_eq!(merged[0], remote[0]);
+        assert_eq!(merged[1], remote[1]);
+        assert!(merged.len() > remote.len(), "bundled rules missing from remote should be preserved");
+        assert_eq!(
+            merged.iter().filter(|(p, _)| p == "^(\\d+) cookies?$").count(),
+            1,
+            "duplicate patterns should not be repeated"
+        );
     }
 }

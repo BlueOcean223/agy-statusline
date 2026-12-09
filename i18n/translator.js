@@ -63,6 +63,10 @@ function agyI18n(DICT, RULES, OPTS) {
     '[data-testid="mcp-server-row"] .font-medium', // 行里的按钮（Configure、Sign out）照常翻译，只排除服务器名
     '[data-testid="voice-picker-name"]',
     '[data-testid="side-question-tab-header-name"]',
+    '[data-testid="conversation-hover-card-machine-name"]',
+    '[data-testid="chat-credential-card-hosts"]',
+    '[data-testid="agent-selector-label"]',
+    '[data-testid="agent-selector-option"]',
   ].join(',');
   const EXCLUDE = [
     '[data-markdown-root]',
@@ -98,7 +102,7 @@ function agyI18n(DICT, RULES, OPTS) {
 
   // 改了本文件的逻辑就把版本号加 1：已打开的窗口会停掉旧翻译器、换成新的，不用刷新。
   // 版本号相同时只更新词典和规则。
-  const VERSION = 14;
+  const VERSION = 15;
   const existing = window.__agyI18n;
   // 选项（插件框架的排除 / 放行 / 专用规则）变了也要换成新的翻译器：旧的闭包里还是旧选项（v12）
   const OPTS_KEY = JSON.stringify(OPTS || null);
@@ -238,15 +242,26 @@ function agyI18n(DICT, RULES, OPTS) {
     }
   };
   const errorText = (src) => { const t = src.trim(); return /\s/.test(t) && ERROR_RE.test(t) ? t : null; };
-  // 同一英文在不同语境含义不同时，按祖先选择器覆盖词典（不走全局 memo，避免与全局词典互相污染）。
-  // 例：上下文窗口弹窗（context-usage-panel）里的 "Free" 是“可用”而非套餐里的“免费”，"of" 是“/”（75K / 512K tokens）。
+  // 同一英文在不同语境含义不同，或需在 USER_NAMED 排除容器内仅放行固定内置项时，按祖先选择器精确覆盖
+  // （不走全局 memo，避免与全局词典互相污染；先 O(1) 查 SCOPED_KEYS，未命中直接跳过 DOM 查找）。
+  // 例：上下文窗口弹窗（context-usage-panel）里的 "Free" 是“可用”而非套餐里的“免费”，"of" 是“/”（75K / 512K tokens）；
+  // 储备重置计数（banked-resets-count）里 React 拆出的 " available" 应译为“次可用”；
+  // 智能体选择器（agent-selector-*）整体按 USER_NAMED 排除自定义名称，仅放行内置固定文案。
+  const SCOPED_IN_EXCLUDED = '[data-testid="agent-selector-label"],[data-testid="agent-selector-option"]';
   const SCOPED = [
     ['[data-testid="context-usage-panel"]', new Map([['Free', '可用'], ['of', '/']])],
+    ['[data-testid="banked-resets-count"]', new Map([['available', '次可用']])],
+    [
+      SCOPED_IN_EXCLUDED,
+      new Map([['Main Agent', '主智能体'], ['Getting scripts...', '正在获取脚本…'], ['New Agent Script', '新建智能体脚本']]),
+    ],
   ];
+  const SCOPED_KEYS = new Set();
+  for (const [, map] of SCOPED) for (const k of map.keys()) SCOPED_KEYS.add(k);
   const scopedTranslate = (s, el) => {
     if (!el || !s || dict.size === 0) return null;
     const t = s.trim();
-    if (!t) return null;
+    if (!t || !SCOPED_KEYS.has(t)) return null;
     for (const [sel, map] of SCOPED) {
       const v = map.get(t);
       if (v !== undefined && el.closest(sel)) {
@@ -262,17 +277,24 @@ function agyI18n(DICT, RULES, OPTS) {
   const doText = (node, checked) => {
     if (paused) return;
     const o = origText.get(node);
-    if (!checked && !o && isExcludedCached(node.parentElement)) return; // 没翻过的、在排除区域里的：不用翻译就能跳过
     const v = node.nodeValue;
     const src = o && v === o[1] ? o[0] : v; // 还是我们写的译文：按原文重翻
-    const r = scopedTranslate(src, node.parentElement) ?? translate(src);
+    const scoped = scopedTranslate(src, node.parentElement);
+    if (scoped === null && !checked && !o && isExcludedCached(node.parentElement)) return; // 没翻过的、在排除区域里的：不用翻译就能跳过
+    if (scoped === null && !checked && o && isExcluded(node.parentElement)) {
+      if (src === o[0] && v !== src) node.nodeValue = src;
+      origText.delete(node);
+      markOrig(node.parentElement, null, node);
+      return;
+    }
+    const r = scoped ?? translate(src);
     if (r === null) {
       if (o && src === o[0] && v !== src) node.nodeValue = src; // 新词典里没有了：恢复原文
       if (o) { origText.delete(node); markOrig(node.parentElement, null, node); }
       else noteMissing(src); // 没翻过的已经确认不在排除区域里（翻过的这次先不记，免得记下被挪进排除区域的文字）
       return;
     }
-    if (!checked && isExcluded(node.parentElement)) return;
+    if (scoped === null && !checked && isExcluded(node.parentElement)) return;
     origText.set(node, [src, r]);
     if (r !== v) node.nodeValue = r;
     markOrig(node.parentElement, errorText(src), node);
@@ -303,8 +325,15 @@ function agyI18n(DICT, RULES, OPTS) {
     walkTree(root);
     if (root.nodeType === 1) walkAllowed(root);
   };
+  const walkScopedOnly = (el) => {
+    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = w.nextNode())) doText(n, false);
+  };
   const walkAllowed = (root) => {
     for (const a of root.querySelectorAll(ALLOW)) walkTree(a);
+    if (root.closest && root.closest(SCOPED_IN_EXCLUDED)) walkScopedOnly(root);
+    else for (const a of root.querySelectorAll(SCOPED_IN_EXCLUDED)) walkScopedOnly(a);
   };
   const walkTree = (root) => {
     if (root.nodeType === 3) { doText(root, true); return; }
