@@ -9,6 +9,7 @@
 //! Antigravity 2.33+ only opens the debugging port when launched with `--remote-debugging-port`;
 //! the port is then written to `<userData>/DevToolsActivePort`.
 
+use crate::config::SeasonTheme;
 use crate::http;
 use crate::live::{SharedRef, wake};
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 
 const BAR_JS: &str = include_str!("../web/bar.js");
+const SEASON_JS: &str = include_str!("../web/season.js");
 // Chinese UI from agy-zh-pack (MIT, see i18n/LICENSE): translator v15 with detached-node guard,
 // scoped context overrides, sentence fallback, temporary English toggle, and per-frame options.
 const I18N_TRANSLATOR: &str = include_str!("../i18n/translator.js");
@@ -75,6 +77,22 @@ fn pause_i18n_expr(paused: bool, quiet: bool) -> String {
     format!(
         "if (window.__agyI18n && window.__agyI18n.setPaused) {{ try {{ window.__agyI18n.setPaused({paused}, {quiet}); }} catch (e) {{}} }}"
     )
+}
+
+fn season_source(cfg: &SeasonTheme) -> String {
+    let json = serde_json::to_string(cfg).unwrap_or_else(|_| r#"{"theme":"off","intensity":"normal"}"#.into());
+    format!(
+        "{SEASON_JS}\ntry {{ window.__agySeason && window.__agySeason.configure({json}); }} catch (e) {{ console.warn('agy season', e); }}"
+    )
+}
+
+fn configure_season_expr(cfg: &SeasonTheme) -> String {
+    let json = serde_json::to_string(cfg).unwrap_or_else(|_| r#"{"theme":"off","intensity":"normal"}"#.into());
+    format!("if (window.__agySeason) {{ try {{ window.__agySeason.configure({json}); }} catch (e) {{}} }}")
+}
+
+fn destroy_season_expr() -> &'static str {
+    "if (window.__agySeason) { try { window.__agySeason.destroy(); } catch (e) {} }"
 }
 
 fn devtools_port_file() -> Option<PathBuf> {
@@ -372,6 +390,10 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
     let mut zh_add_id: Option<u64> = None;
     let mut zh_script: Option<String> = None;
     let mut zh_old_script: Option<String> = None;
+    let mut season_applied: Option<SeasonTheme> = None;
+    let mut season_add_id: Option<u64> = None;
+    let mut season_script: Option<String> = None;
+    let mut season_old_script: Option<String> = None;
     // `None` = never polled, so the first loop polls. Not `Instant::now() - POLL_EVERY`: on
     // Windows an Instant cannot predate boot, and that subtraction panics right after boot.
     let mut polled_at: Option<Instant> = None;
@@ -385,7 +407,10 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
             polled_at = Some(Instant::now());
             page.send(
                 "Runtime.evaluate",
-                json!({ "expression": "window.__agyBar ? window.__agyBar.panes() : null", "returnByValue": true }),
+                json!({
+                    "expression": "(() => { const p = window.__agyBar ? window.__agyBar.panes() : null; if (p) p.seasonOk = !!(window.__agySeason && window.__agySeason.configured && window.__agySeason.configured()); return p; })()",
+                    "returnByValue": true
+                }),
             )?;
             poll_id = Some(page.seq);
         }
@@ -409,9 +434,22 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                         let _ = page.send("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": old }));
                     }
                 }
+                if season_add_id.is_some() && v["id"].as_u64() == season_add_id {
+                    season_add_id = None;
+                    season_script = v["result"]["identifier"].as_str().map(str::to_string);
+                    if let Some(old) = season_old_script.take() {
+                        let _ = page.send("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": old }));
+                    }
+                }
                 if poll_id.is_some() && v["id"].as_u64() == poll_id {
                     poll_id = None;
                     let r = &v["result"]["result"]["value"];
+                    if r["seasonOk"] == false && season_applied.as_ref().is_some_and(SeasonTheme::is_active) {
+                        season_applied = None;
+                    }
+                    if r["seasonOk"] == true && season_applied.as_ref().is_some_and(|s| !s.is_active()) {
+                        let _ = page.send("Runtime.evaluate", json!({ "expression": destroy_season_expr() }));
+                    }
                     if r["remote"] == true {
                         is_remote = true;
                         let removed = shared.0.lock().ok().and_then(|mut s| s.panes.remove(id)).is_some();
@@ -448,25 +486,37 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
             Err(e) => return Err(e.to_string()),
         }
 
-        let (rev, payload, want_zh, i18n_rev, i18n_dict, i18n_rules, pause_rev, paused, pause_origin, pause_quiet) =
-            match shared.0.lock() {
-                Ok(s) => {
-                    let need_zh_src = s.ui_zh && (zh_applied != Some(true) || zh_rev != s.i18n_rev);
-                    (
-                        s.rev,
-                        if s.rev != pushed_rev { s.payload.clone() } else { String::new() },
-                        s.ui_zh,
-                        s.i18n_rev,
-                        if need_zh_src { s.i18n_dict.clone() } else { None },
-                        if need_zh_src { s.i18n_rules.clone() } else { None },
-                        s.ui_zh_pause_rev,
-                        s.ui_zh_paused,
-                        s.ui_zh_pause_origin.clone(),
-                        s.ui_zh_pause_quiet,
-                    )
-                }
-                Err(_) => return Err("state poisoned".into()),
-            };
+        let (
+            rev,
+            payload,
+            want_zh,
+            i18n_rev,
+            i18n_dict,
+            i18n_rules,
+            pause_rev,
+            paused,
+            pause_origin,
+            pause_quiet,
+            want_season,
+        ) = match shared.0.lock() {
+            Ok(s) => {
+                let need_zh_src = s.ui_zh && (zh_applied != Some(true) || zh_rev != s.i18n_rev);
+                (
+                    s.rev,
+                    if s.rev != pushed_rev { s.payload.clone() } else { String::new() },
+                    s.ui_zh,
+                    s.i18n_rev,
+                    if need_zh_src { s.i18n_dict.clone() } else { None },
+                    if need_zh_src { s.i18n_rules.clone() } else { None },
+                    s.ui_zh_pause_rev,
+                    s.ui_zh_paused,
+                    s.ui_zh_pause_origin.clone(),
+                    s.ui_zh_pause_quiet,
+                    s.season.clone(),
+                )
+            }
+            Err(_) => return Err("state poisoned".into()),
+        };
         if zh_add_id.is_none() && (zh_applied != Some(want_zh) || (want_zh && zh_rev != i18n_rev)) {
             if want_zh {
                 let src = i18n_source(i18n_dict.as_deref(), i18n_rules.as_deref(), MAIN_I18N_OPTS);
@@ -498,6 +548,31 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
             if pause_origin.as_deref() != Some(id) {
                 page.send("Runtime.evaluate", json!({ "expression": pause_i18n_expr(paused, pause_quiet) }))?;
             }
+        }
+        if season_add_id.is_none() && season_applied.as_ref() != Some(&want_season) {
+            let was_active = season_applied.as_ref().is_some_and(SeasonTheme::is_active);
+            if want_season.is_active() {
+                let src = season_source(&want_season);
+                season_old_script = season_script.take();
+                page.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": src }))?;
+                season_add_id = Some(page.seq);
+                if was_active {
+                    page.send("Runtime.evaluate", json!({ "expression": configure_season_expr(&want_season) }))?;
+                } else {
+                    page.send("Runtime.evaluate", json!({ "expression": src }))?;
+                }
+            } else {
+                if let Some(sid) = season_script.take() {
+                    page.send("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": sid }))?;
+                }
+                if let Some(old) = season_old_script.take() {
+                    page.send("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": old }))?;
+                }
+                // Always run destroy (no-op if not injected) so restarting the sidecar with theme=off
+                // also clears any seasonal overlay left over from a previous sidecar process.
+                page.send("Runtime.evaluate", json!({ "expression": destroy_season_expr() }))?;
+            }
+            season_applied = Some(want_season);
         }
         if !is_remote && rev != pushed_rev && !payload.is_empty() {
             page.push(&payload)?;
@@ -635,5 +710,18 @@ mod tests {
         assert!(v["exclude"].as_array().is_some_and(|a| !a.is_empty()));
         assert!(v["allow"].as_array().is_some_and(|a| !a.is_empty()));
         assert!(v["rules"].as_array().is_some_and(|a| a.len() == 2));
+    }
+
+    #[test]
+    fn season_expressions_embed_valid_config_json() {
+        let cfg = SeasonTheme { theme: "autumn".into(), intensity: "vivid".into(), ..Default::default() };
+        let src = season_source(&cfg);
+        assert!(src.contains("window.__agySeason"));
+        assert!(src.contains(r#""theme":"autumn""#));
+        assert!(src.contains(r#""native_effects":"auto""#));
+        assert!(src.contains(r#""idle_corners":true"#));
+        let upd = configure_season_expr(&cfg);
+        assert!(upd.contains("window.__agySeason.configure("));
+        assert!(upd.contains(r#""intensity":"vivid""#));
     }
 }

@@ -174,6 +174,7 @@
     panelTheme.classList.toggle('hidden', activeTab !== 'theme');
     panelSettings.classList.toggle('hidden', activeTab !== 'settings');
     hideHoverCard();
+    if (activeTab !== 'theme' && seasonPreview) seasonPreview.pause();
     // Auto-expand statusbar preview when entering Theme tab so live edits are immediately visible.
     if (activeTab === 'theme' && stripCollapsed) setStripCollapsed(false);
     if (activeTab === 'usage') {
@@ -391,16 +392,6 @@
     draft = { ...(draft || {}), ...patch };
     const nextLang = effectiveLang();
     const langChanged = nextLang !== prevLang;
-    if (langChanged) syncStaticLang();
-    if (last) {
-      renderStrip(last);
-      syncTabTitle(last);
-      if (langChanged) {
-        syncHeaderDynamic(last);
-        renderPanels(last, true);
-      } else if (activeTab === 'theme') renderTheme(last, true);
-    }
-    setSaveState(tr('保存中…', 'Saving…'));
     clearTimeout(saveTimer);
     saveTimer = setTimeout(async () => {
       const sent = draft;
@@ -415,10 +406,23 @@
         setSaveState(tr('保存失败：', 'Save failed: ') + e.message, true, false);
       }
     }, 350);
+    if (langChanged) syncStaticLang();
+    if (last) {
+      renderStrip(last);
+      syncTabTitle(last);
+      if (langChanged) {
+        syncHeaderDynamic(last);
+        renderPanels(last, true);
+      } else if (activeTab === 'theme') renderTheme(last, true);
+    }
+    setSaveState(tr('保存中…', 'Saving…'));
   }
   function setSaveState(text, bad = false, ok = false) {
-    const n = $('save-state') || $('theme-save-state');
-    if (n) {
+    const targets = activeTab === 'theme'
+      ? [$('theme-save-state'), $('season-save-state')]
+      : [$('save-state')];
+    for (const n of targets) {
+      if (!n) continue;
       n.textContent = text;
       n.classList.toggle('bad', !!bad);
       n.classList.toggle('ok', !!ok);
@@ -1747,14 +1751,53 @@
 
   // ---------------------------------------------------------------- Theme tab
   const DEFAULT_LOOK = { palette: 'cometix', skin: 'plain', bars: 'thin', density: 'compact', icons: 'solid' };
+  const DEFAULT_SEASON = {
+    theme: 'off',
+    intensity: 'normal',
+    native_effects: 'auto',
+    particles: true,
+    rim: true,
+    idle_corners: true,
+    pause_unfocused: false,
+  };
+  let seasonPreview = null;
+  let seasonCat = null;
+  let seasonPreviewTyping = false;
 
   function renderTheme(p, force = false) {
     if (!window.__agyBar) return;
-    if (!force && panelTheme.childElementCount) return;
+    if (!force && panelTheme.childElementCount) {
+      if (seasonPreview) seasonPreview.resume();
+      return;
+    }
+    if (seasonPreview) { seasonPreview.destroy(); seasonPreview = null; }
     const c = activeConfig(p);
     const look = { ...DEFAULT_LOOK, ...(c.bar_look || {}) };
+    const rawSeason = c.season || {};
+    const season = {
+      ...DEFAULT_SEASON,
+      ...rawSeason,
+      native_effects: rawSeason.native_effects ?? rawSeason.native_snow ?? DEFAULT_SEASON.native_effects,
+    };
     const pals = window.__agyBar.PALETTES || [];
-    const darkCls = isDarkTheme() ? ' dark' : '';
+    const seasons = (window.__agySeason && window.__agySeason.THEMES) || [];
+    const seasonList = seasons.filter((s) => s.category === 'season');
+    const holidayList = seasons.filter((s) => s.category === 'holiday');
+    const dark = isDarkTheme();
+    const darkCls = dark ? ' dark' : '';
+    const autoResolvedId = window.__agySeason ? window.__agySeason.resolveTheme('auto') : 'winter';
+    const autoResolvedObj = seasons.find((s) => s.id === autoResolvedId);
+    const activeSeasonObj = seasons.find((s) => s.id === season.theme);
+    if (!seasonCat) {
+      seasonCat = (activeSeasonObj && activeSeasonObj.category === 'holiday') ? 'holiday' : 'season';
+    }
+    const seasonName = (s) => (s ? (isEn() ? s.nameEn : s.name) : '');
+    const seasonShort = (s) => seasonName(s).replace(/^[^·]*·\s*/, '');
+    const seasonBadge = season.theme === 'off'
+      ? tr('预览 · 未开启', 'Preview · Off')
+      : season.theme === 'auto'
+        ? tr('自动 · ', 'Auto · ') + seasonName(autoResolvedObj)
+        : tr('实时预览 · ', 'Live preview · ') + seasonName(activeSeasonObj);
 
     const rowHtml = (label, key, opts) => `
       <div class="item">
@@ -1763,6 +1806,29 @@
           ${opts.map(([v, txt]) => `<button type="button" class="${look[key] === v ? 'on' : ''}" data-look-key="${key}" data-look-val="${v}">${txt}</button>`).join('')}
         </div>
       </div>`;
+
+    const visibleList = seasonCat === 'holiday' ? holidayList : seasonList;
+    const seasonTilesHtml = visibleList.map((st) => {
+      const on = season.theme === st.id;
+      const autoHit = season.theme === 'auto' && autoResolvedId === st.id;
+      const dots = dark ? st.dotsDark : st.dotsLight;
+      let tag = isEn() ? st.tagEn : st.tag;
+      if (on) tag = tr('使用中', 'Active');
+      else if (autoHit) tag = tr('自动命中', 'Auto active');
+      return `
+        <button type="button" class="pal-tile ${on ? 'on' : ''}" data-season-id="${esc(st.id)}">
+          <div class="pal-head">
+            <span class="pal-name">${esc(seasonName(st))}</span>
+            <span class="pal-tag">${esc(tag)}</span>
+          </div>
+          <div class="season-dots">
+            ${dots.map((col) => `<span style="background:${esc(col)}"></span>`).join('')}
+          </div>
+        </button>`;
+    }).join('');
+
+    const hasSeasonDot = seasonList.some((s) => s.id === season.theme);
+    const hasHolidayDot = holidayList.some((s) => s.id === season.theme);
 
     panelTheme.innerHTML = `
       <div class="sec-title">
@@ -1798,11 +1864,138 @@
         ${rowHtml(tr('图标样式', 'Icons'), 'icons', [['solid', tr('实心', 'Solid')], ['outline', tr('线条', 'Outline')], ['unicode', tr('字符', 'Glyphs')], ['off', tr('关闭', 'Off')]])}
       </div>
       <div class="form-hint" style="margin:8px 4px 0">${tr('所有配色均含浅色与深色两版，随 Antigravity 明暗主题自动切换；点选后立刻反映在顶部状态栏预览并自动同步到所有窗口。', 'Every palette has light and dark variants following Antigravity’s theme; selections preview immediately and sync across all windows.')}</div>
+
+      ${seasons.length ? `
+        <div class="sec-title">
+          <span>${tr('季节与节日氛围', 'Seasonal & Holiday Touches')}</span>
+          <span id="season-save-state" class="save-state">${esc(
+            season.theme === 'off'
+              ? (season.native_effects === 'hide' ? tr('仅隐藏原生动画', 'Hiding native effects') : tr('已关闭', 'Off'))
+              : tr('输入框实时同步', 'Synced to composer')
+          )}</span>
+        </div>
+        <div class="season-stage">
+          <div class="season-stage-badge">${esc(seasonBadge)}</div>
+          <div class="season-state-seg" role="group" aria-label="${tr('预览输入态', 'Preview input state')}">
+            <button type="button" class="${!seasonPreviewTyping ? 'on' : ''}" data-season-preview-typing="0">${tr('空态', 'Idle')}</button>
+            <button type="button" class="${seasonPreviewTyping ? 'on' : ''}" data-season-preview-typing="1">${tr('输入态', 'Typing')}</button>
+          </div>
+          <div class="season-mock-box" id="season-mock-box">
+            <span id="season-mock-ph" class="season-mock-ph ${seasonPreviewTyping ? 'typing' : ''}">${
+              seasonPreviewTyping
+                ? tr('帮我看看这段代码还能怎么优化…', 'Help me refine this animation…')
+                : tr('向 Antigravity 提问…', 'Ask Antigravity anything…')
+            }</span>
+            <span class="season-mock-send" aria-hidden="true">↑</span>
+          </div>
+          <div class="season-stage-canvas" id="season-stage-canvas" aria-hidden="true"></div>
+        </div>
+
+        <div class="season-mode-row">
+          <button type="button" class="season-mode-btn ${season.theme === 'off' ? 'on' : ''}" data-season-id="off">
+            <span class="pal-name">${tr('关闭', 'Off')}</span>
+            <span class="pal-tag">${season.theme === 'off' ? tr('使用中', 'Active') : tr('保持原生', 'Native')}</span>
+          </button>
+          <button type="button" class="season-mode-btn ${season.theme === 'auto' ? 'on' : ''}" data-season-id="auto">
+            <span class="pal-name">${tr('自动随历', 'Auto Calendar')}</span>
+            <span class="pal-tag">${tr('当前：', 'Now: ') + esc(seasonShort(autoResolvedObj))}</span>
+          </button>
+        </div>
+
+        <div class="season-cat-bar" role="tablist">
+          <button type="button" class="season-cat-btn ${seasonCat === 'season' ? 'on' : ''}" data-season-cat="season" role="tab" aria-selected="${seasonCat === 'season'}">
+            <span>${tr('季节向', 'Seasons')}</span>
+            <span class="season-cat-cnt">${seasonList.length}</span>
+            ${hasSeasonDot && seasonCat !== 'season' ? '<span class="season-cat-dot" aria-hidden="true"></span>' : ''}
+          </button>
+          <button type="button" class="season-cat-btn ${seasonCat === 'holiday' ? 'on' : ''}" data-season-cat="holiday" role="tab" aria-selected="${seasonCat === 'holiday'}">
+            <span>${tr('节日向', 'Holidays')}</span>
+            <span class="season-cat-cnt">${holidayList.length}</span>
+            ${hasHolidayDot && seasonCat !== 'holiday' ? '<span class="season-cat-dot" aria-hidden="true"></span>' : ''}
+          </button>
+        </div>
+
+        <div class="pal-grid">${seasonTilesHtml}</div>
+
+        <div class="surface season-int-wrap">
+          <div class="item">
+            <div class="item-info">
+              <div class="item-title">${tr('Antigravity 原生动画', 'Native AGY effects')}</div>
+              <div class="item-sub">${tr('自动：开启自定义氛围时隐藏自带季节动画与输入框装饰', 'Auto: hides built-in seasonal animations & composer touches while custom theme is on')}</div>
+            </div>
+            <div class="pill-seg">
+              ${[['auto', tr('自动隐藏', 'Auto')], ['hide', tr('始终隐藏', 'Hide')], ['keep', tr('保留', 'Keep')]].map(([v, txt]) =>
+                `<button type="button" class="${season.native_effects === v ? 'on' : ''}" data-season-native="${v}">${txt}</button>`).join('')}
+            </div>
+          </div>
+          <div class="item ${season.theme === 'off' ? 'season-row-muted' : ''}">
+            <div class="item-info"><div class="item-title">${tr('氛围强度', 'Intensity')}</div></div>
+            <div class="pill-seg">
+              ${[['subtle', tr('轻柔', 'Subtle')], ['normal', tr('适中', 'Normal')], ['vivid', tr('浓郁', 'Vivid')]].map(([v, txt]) =>
+                `<button type="button" class="${season.intensity === v ? 'on' : ''}" data-season-int="${v}">${txt}</button>`).join('')}
+            </div>
+          </div>
+          <div class="item ${season.theme === 'off' ? 'season-row-muted' : ''}">
+            <div class="item-info">
+              <div class="item-title">${tr('飘落粒子动效', 'Drifting particles')}</div>
+              <div class="item-sub">${tr('关闭后仅保留输入框边缘与角饰', 'Turn off to keep calm rim & corner accents only')}</div>
+            </div>
+            <label class="m3-sw">
+              <input type="checkbox" data-season-toggle="particles" ${season.particles !== false ? 'checked' : ''} />
+              <span></span>
+            </label>
+          </div>
+          <div class="item ${season.theme === 'off' ? 'season-row-muted' : ''}">
+            <div class="item-info">
+              <div class="item-title">${tr('顶边光带与摆件', 'Top rim & ornaments')}</div>
+              <div class="item-sub">${tr('积雪层、氛围光带、弯月、灯笼与微光彩灯', 'Snowdrift, top glow, moon, lanterns & fairy lights')}</div>
+            </div>
+            <label class="m3-sw">
+              <input type="checkbox" data-season-toggle="rim" ${season.rim !== false ? 'checked' : ''} />
+              <span></span>
+            </label>
+          </div>
+          <div class="item ${season.theme === 'off' ? 'season-row-muted' : ''}">
+            <div class="item-info">
+              <div class="item-title">${tr('空态边角装饰', 'Idle corner art')}</div>
+              <div class="item-sub">${tr('输入框为空时浮现冰晶/花枝/蛛网/梅枝，输入内容后自动融化淡出', 'Blooms inside empty composer corners (frost, twigs, cobweb, plum) and melts smoothly on typing')}</div>
+            </div>
+            <label class="m3-sw">
+              <input type="checkbox" data-season-toggle="idle_corners" ${season.idle_corners !== false ? 'checked' : ''} />
+              <span></span>
+            </label>
+          </div>
+          <div class="item ${season.theme === 'off' ? 'season-row-muted' : ''}">
+            <div class="item-info">
+              <div class="item-title">${tr('窗口失焦时暂停动画', 'Pause when unfocused')}</div>
+              <div class="item-sub">${tr('默认切到其他窗口降至 12fps，开启后完全静止省电', 'Idles at 12fps by default; enable to freeze completely when unfocused')}</div>
+            </div>
+            <label class="m3-sw">
+              <input type="checkbox" data-season-toggle="pause_unfocused" ${season.pause_unfocused ? 'checked' : ''} />
+              <span></span>
+            </label>
+          </div>
+        </div>
+        <div class="form-hint" style="margin:8px 4px 0">${tr(
+          '所有主题均含浅色/深色双版，独立于状态栏开关生效；全部关闭时零脚本注入。如需彻底关闭官方季节动画，也可在 Antigravity「设置 → 外观 → 节日装饰」关闭。',
+          'All themes include light & dark variants and work independently of the statusline toggle, with zero injection when off. Official effects can also be toggled in Antigravity Settings → Appearance → Seasonal touches.'
+        )}</div>
+      ` : ''}
     `;
 
     const updateLook = (patch) => {
       const cur = { ...DEFAULT_LOOK, ...(activeConfig(last).bar_look || {}) };
       scheduleSave({ bar_look: { ...cur, ...patch } });
+    };
+    const updateSeason = (patch) => {
+      const prevRaw = activeConfig(last).season || {};
+      const cur = {
+        ...DEFAULT_SEASON,
+        ...prevRaw,
+        native_effects: prevRaw.native_effects ?? prevRaw.native_snow ?? DEFAULT_SEASON.native_effects,
+      };
+      delete cur.native_snow;
+      scheduleSave({ season: { ...cur, ...patch } });
     };
     panelTheme.querySelectorAll('[data-pal-id]').forEach((btn) => {
       btn.addEventListener('click', () => updateLook({ palette: btn.dataset.palId }));
@@ -1810,7 +2003,61 @@
     panelTheme.querySelectorAll('[data-look-key]').forEach((btn) => {
       btn.addEventListener('click', () => updateLook({ [btn.dataset.lookKey]: btn.dataset.lookVal }));
     });
+    panelTheme.querySelectorAll('[data-season-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.seasonId;
+        const meta = seasons.find((s) => s.id === id);
+        if (meta && (meta.category === 'season' || meta.category === 'holiday')) seasonCat = meta.category;
+        updateSeason({ theme: id });
+      });
+    });
+    panelTheme.querySelectorAll('[data-season-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextCat = btn.dataset.seasonCat;
+        if (nextCat === seasonCat) return;
+        seasonCat = nextCat;
+        renderTheme(last, true);
+      });
+    });
+    panelTheme.querySelectorAll('[data-season-int]').forEach((btn) => {
+      btn.addEventListener('click', () => updateSeason({ intensity: btn.dataset.seasonInt }));
+    });
+    panelTheme.querySelectorAll('[data-season-native]').forEach((btn) => {
+      btn.addEventListener('click', () => updateSeason({ native_effects: btn.dataset.seasonNative }));
+    });
+    panelTheme.querySelectorAll('[data-season-toggle]').forEach((inp) => {
+      inp.addEventListener('change', () => updateSeason({ [inp.dataset.seasonToggle]: inp.checked }));
+    });
+    panelTheme.querySelectorAll('[data-season-preview-typing]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        seasonPreviewTyping = btn.dataset.seasonPreviewTyping === '1';
+        panelTheme.querySelectorAll('[data-season-preview-typing]').forEach((b) => {
+          b.classList.toggle('on', (b.dataset.seasonPreviewTyping === '1') === seasonPreviewTyping);
+        });
+        const ph = $('season-mock-ph');
+        if (ph) {
+          ph.classList.toggle('typing', seasonPreviewTyping);
+          ph.textContent = seasonPreviewTyping
+            ? tr('帮我看看这段代码还能怎么优化…', 'Help me refine this animation…')
+            : tr('向 Antigravity 提问…', 'Ask Antigravity anything…');
+        }
+        if (seasonPreview && seasonPreview.setTyping) seasonPreview.setTyping(seasonPreviewTyping);
+      });
+    });
     $('btn-look-reset')?.addEventListener('click', () => scheduleSave({ bar_look: { ...DEFAULT_LOOK } }));
+
+    const canvasHost = $('season-stage-canvas');
+    const mockBox = $('season-mock-box');
+    if (canvasHost && window.__agySeason) {
+      try {
+        seasonPreview = window.__agySeason.previewInto(canvasHost, season, dark, {
+          boxEl: mockBox,
+          typing: seasonPreviewTyping,
+        });
+      } catch (e) {
+        console.warn('agy season preview', e);
+      }
+    }
   }
 
   // ---------------------------------------------------------------- Settings tab (Antigravity Tonal Quiet)

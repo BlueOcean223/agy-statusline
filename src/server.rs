@@ -22,6 +22,7 @@ const STYLES_CSS: &str = include_str!("../web/styles.css");
 const APP_JS: &str = include_str!("../web/app.js");
 const PRELOAD_JS: &str = include_str!("../web/preload.js");
 const BAR_JS: &str = include_str!("../web/bar.js");
+const SEASON_JS: &str = include_str!("../web/season.js");
 
 fn url_decode(s: &str) -> String {
     let mut bytes = Vec::with_capacity(s.len());
@@ -202,6 +203,9 @@ fn handle_client(stream: TcpStream, ui_token: String) {
         }
         ("GET", "/bar.js") => {
             send_response(stream, 200, "application/javascript; charset=utf-8", BAR_JS.as_bytes());
+        }
+        ("GET", "/season.js") => {
+            send_response(stream, 200, "application/javascript; charset=utf-8", SEASON_JS.as_bytes());
         }
         ("GET", "/api/panel") => {
             let conv_id = query.get("conversationId").map(String::as_str).filter(|s| !s.is_empty());
@@ -401,12 +405,13 @@ fn handle_client(stream: TcpStream, ui_token: String) {
             let prev_ui_zh = load_config(&plugin_data).ui_zh;
             let cfg = apply_config_patch(&plugin_data, patch);
             if let Some(shared) = LIVE.get() {
-                if cfg.ui_zh != prev_ui_zh
-                    && let Ok(mut s) = shared.0.lock()
-                {
-                    s.ui_zh_paused = false;
-                    s.ui_zh_pause_rev += 1;
-                    s.ui_zh_pause_origin = None;
+                if let Ok(mut s) = shared.0.lock() {
+                    s.season = cfg.season.clone();
+                    if cfg.ui_zh != prev_ui_zh {
+                        s.ui_zh_paused = false;
+                        s.ui_zh_pause_rev += 1;
+                        s.ui_zh_pause_origin = None;
+                    }
                 }
                 if let Some(en) = toggle_sync {
                     updater::apply_remote_cache_to_shared(&plugin_data, shared, en);
@@ -475,9 +480,12 @@ static LIVE: std::sync::OnceLock<crate::live::SharedRef> = std::sync::OnceLock::
 fn start_live(panel_port: u16) {
     let app_data = find_app_data_dir();
     let plugin_data = find_plugin_data_dir(&app_data);
+    let init_cfg = load_config(&plugin_data);
     let shared: crate::live::SharedRef = std::sync::Arc::default();
     if let Ok(mut s) = shared.0.lock() {
         s.panel_port = panel_port;
+        s.ui_zh = init_cfg.ui_zh;
+        s.season = init_cfg.season;
     }
     let _ = LIVE.set(shared.clone());
 

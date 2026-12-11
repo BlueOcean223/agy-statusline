@@ -262,6 +262,80 @@ impl BarLook {
     }
 }
 
+/// Seasonal & holiday visual atmosphere around the chat composer (injected on demand over CDP).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeasonTheme {
+    /// off | auto | spring | spring-rain | summer | autumn | winter | aurora
+    /// | spring-festival | dragon-boat | mid-autumn | halloween | christmas | new-year
+    pub theme: String,
+    /// subtle | normal | vivid
+    pub intensity: String,
+    /// How to handle Antigravity's built-in seasonal animations:
+    /// auto (hide while custom theme is on) | hide | keep
+    #[serde(alias = "native_snow")]
+    pub native_effects: String,
+    /// Render drifting particles (petals, rain, fireflies, leaves, snow, lanterns, fireworks, etc.).
+    pub particles: bool,
+    /// Render top-border ambient glow & rim accents (snowdrift, petals, moon, lanterns, ripples).
+    pub rim: bool,
+    /// Render inner-corner idle motifs (e.g. frost dendrites, cherry twigs, cobwebs) that melt away while typing.
+    pub idle_corners: bool,
+    /// Fully pause animation whenever the Antigravity window loses focus (instead of idling at 12fps).
+    pub pause_unfocused: bool,
+}
+
+impl Default for SeasonTheme {
+    fn default() -> Self {
+        Self {
+            theme: "off".into(),
+            intensity: "normal".into(),
+            native_effects: "auto".into(),
+            particles: true,
+            rim: true,
+            idle_corners: true,
+            pause_unfocused: false,
+        }
+    }
+}
+
+impl SeasonTheme {
+    pub fn sanitize(&mut self) {
+        const THEMES: &[&str] = &[
+            "off",
+            "auto",
+            "spring",
+            "spring-rain",
+            "summer",
+            "autumn",
+            "winter",
+            "aurora",
+            "spring-festival",
+            "dragon-boat",
+            "mid-autumn",
+            "halloween",
+            "christmas",
+            "new-year",
+        ];
+        const INTENSITIES: &[&str] = &["subtle", "normal", "vivid"];
+        const NATIVE_MODES: &[&str] = &["auto", "hide", "keep"];
+        if !THEMES.contains(&self.theme.as_str()) {
+            self.theme = "off".into();
+        }
+        if !INTENSITIES.contains(&self.intensity.as_str()) {
+            self.intensity = "normal".into();
+        }
+        if !NATIVE_MODES.contains(&self.native_effects.as_str()) {
+            self.native_effects = "auto".into();
+        }
+    }
+
+    /// True whenever `season.js` needs to be injected (custom theme is on or native effects are forced hidden).
+    pub fn is_active(&self) -> bool {
+        self.theme != "off" || self.native_effects == "hide"
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -278,6 +352,7 @@ pub struct Config {
     pub toolbar_shortcut: bool,
     pub bar_segments: BarSegments,
     pub bar_look: BarLook,
+    pub season: SeasonTheme,
     /// Translate Antigravity's UI to Chinese (i18n/, from agy-zh-pack).
     pub ui_zh: bool,
     /// Language for the statusline tooltips and side panel: `zh` | `en` | `auto` (follows `ui_zh`).
@@ -341,6 +416,7 @@ impl Default for Config {
             toolbar_shortcut: true,
             bar_segments: BarSegments::default(),
             bar_look: BarLook::default(),
+            season: SeasonTheme::default(),
             ui_zh: false,
             panel_lang: "zh".into(),
             relaunch_mode: "never".into(),
@@ -362,6 +438,7 @@ pub struct ConfigPatch {
     pub toolbar_shortcut: Option<bool>,
     pub bar_segments: Option<BarSegments>,
     pub bar_look: Option<BarLook>,
+    pub season: Option<SeasonTheme>,
     pub ui_zh: Option<bool>,
     pub panel_lang: Option<String>,
     pub relaunch_mode: Option<String>,
@@ -878,6 +955,7 @@ pub fn load_config(plugin_data: &Path) -> Config {
     match read_file_keep(&path, |s| toml::from_str::<Config>(s)) {
         ReadFile::Ok(mut cfg) => {
             cfg.bar_look.sanitize();
+            cfg.season.sanitize();
             cfg.panel_lang = sanitize_panel_lang(&cfg.panel_lang);
             cfg.relaunch_mode = sanitize_relaunch_mode(&cfg.relaunch_mode);
             if !cfg.costly_call_usd.is_finite() || cfg.costly_call_usd < 0.0 {
@@ -923,6 +1001,10 @@ pub fn apply_config_patch(plugin_data: &Path, patch: ConfigPatch) -> Config {
     if let Some(mut v) = patch.bar_look {
         v.sanitize();
         cfg.bar_look = v;
+    }
+    if let Some(mut v) = patch.season {
+        v.sanitize();
+        cfg.season = v;
     }
     if let Some(v) = patch.ui_zh {
         cfg.ui_zh = v;
@@ -1119,5 +1201,69 @@ mod tests {
         cfg.ui_zh = true;
         assert_eq!(cfg.effective_panel_lang(), "zh");
         assert!(cfg.toolbar_shortcut);
+    }
+
+    #[test]
+    fn season_theme_sanitizes_and_roundtrips_toml() {
+        let mut s = SeasonTheme {
+            theme: "unknown".into(),
+            intensity: "extreme".into(),
+            native_effects: "bogus".into(),
+            particles: true,
+            rim: false,
+            idle_corners: false,
+            pause_unfocused: true,
+        };
+        s.sanitize();
+        assert_eq!(s.theme, "off");
+        assert_eq!(s.intensity, "normal");
+        assert_eq!(s.native_effects, "auto");
+        assert!(!s.is_active());
+
+        s.native_effects = "hide".into();
+        assert!(s.is_active());
+
+        for t in [
+            "auto",
+            "spring",
+            "spring-rain",
+            "summer",
+            "autumn",
+            "winter",
+            "aurora",
+            "spring-festival",
+            "dragon-boat",
+            "mid-autumn",
+            "halloween",
+            "christmas",
+            "new-year",
+        ] {
+            let mut st = SeasonTheme { theme: t.into(), intensity: "vivid".into(), ..Default::default() };
+            st.sanitize();
+            assert_eq!(st.theme, t);
+            assert_eq!(st.intensity, "vivid");
+            assert!(st.is_active());
+        }
+
+        // Legacy `native_snow` alias still deserializes cleanly.
+        let legacy: SeasonTheme = toml::from_str("theme = \"autumn\"\nnative_snow = \"keep\"\n").unwrap();
+        assert_eq!(legacy.native_effects, "keep");
+        assert!(legacy.idle_corners);
+
+        let cfg = Config {
+            season: SeasonTheme {
+                theme: "mid-autumn".into(),
+                intensity: "subtle".into(),
+                native_effects: "keep".into(),
+                particles: false,
+                rim: true,
+                idle_corners: false,
+                pause_unfocused: true,
+            },
+            ..Default::default()
+        };
+        let encoded = toml::to_string_pretty(&cfg).expect("serialize config with season");
+        let decoded: Config = toml::from_str(&encoded).expect("deserialize config with season");
+        assert_eq!(decoded.season, cfg.season);
     }
 }

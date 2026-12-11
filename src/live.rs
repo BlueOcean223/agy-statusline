@@ -16,7 +16,8 @@
 use crate::call::{Call, CtxBreakdown, CtxItem, DedupSet, ModelAgg, ModelId, Tokens};
 use crate::cli_usage::{CliScanner, CliSnapshot, apply_cli_delta};
 use crate::config::{
-    Config, OnlinePrices, find_app_data_dir, find_cli_data_dir, find_plugin_data_dir, load_config, write_atomic,
+    Config, OnlinePrices, SeasonTheme, find_app_data_dir, find_cli_data_dir, find_plugin_data_dir, load_config,
+    write_atomic,
 };
 use crate::convdb::{self, ConvMeta, DbSig, DirStamp};
 use crate::day::LocalDay;
@@ -536,6 +537,8 @@ pub struct Shared {
     pub hook_events: Vec<(String, String)>,
     /// Mirrors `config.ui_zh` for the CDP threads.
     pub ui_zh: bool,
+    /// Mirrors `config.season` for the CDP threads (injected on demand when enabled).
+    pub season: SeasonTheme,
     /// Temporary English override (Ctrl+Alt+E / Ctrl+Option+E or panel button), synced across pages & Swarm frames.
     pub ui_zh_paused: bool,
     pub ui_zh_pause_rev: u64,
@@ -1602,8 +1605,10 @@ pub fn run(shared: SharedRef) {
                 }
                 let running = eng.summaries.values().filter(|s| s.active()).count();
                 let ui_zh = cfg.ui_zh;
+                let season = cfg.season.clone();
                 set_status(&shared, |s| {
                     s.ui_zh = ui_zh;
+                    s.season = season;
                     s.running = running;
                 });
                 let payload = eng.build_payload(&panes, &cfg, active_online.as_ref(), Clock::read());
