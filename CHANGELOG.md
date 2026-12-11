@@ -4,7 +4,10 @@
 
 ## [Unreleased]
 
+## [v0.5.6] - 2026-12-11
+
 ### 新增 (Added)
+- **可自定义季节与节日输入框氛围主题（`Theme → 季节与节日氛围`，默认关闭）**：新增独立按需注入的轻量 Canvas 动效引擎（`web/season.js`），提供 **季节向（6 套）**（春·落樱、春·细雨、夏·萤火、秋·枫叶、冬·初雪、冬夜·极光）与 **节日向（6 套）**（春节·瑞彩、端午·青粽、中秋·桂月、万圣节·幽夜、圣诞·暖冬、元旦·烟火）共 12 套明暗双版主题，并支持 **自动随历**（内置 2025–2040 春节/端午/中秋精确农历表及元旦/万圣节/圣诞公历窗）；对齐 Antigravity 原生冰封细节，新增严格裁切在输入框圆角内的**空态边角精绘层**（冰花霜蕨、樱枝、雨珠、竹影、秋枝、星座、红梅回纹、金桂、双角蛛网小蜘蛛、松枝冬青等），未输入内容时缓缓浮现、打字瞬间顺滑融化淡出；右侧 `Theme` 页提供带「空态 / 输入态」对比按钮的实时预览舞台、季节/节日分类切换以及 6 项细粒度控制（`Antigravity 原生动画` 自动隐藏/始终隐藏/保留、`氛围强度`、`飘落粒子动效`、`顶边光带与摆件`、`空态边角装饰`、`窗口失焦时暂停动画`），独立于状态栏开关生效且关闭时零脚本注入。
 - **一行命令安装与卸载脚本（`install.sh` / `install.ps1`）**：支持 macOS（`curl | bash`）与 Windows（PowerShell `irm | iex`，纯 ASCII 兼容 PowerShell 5.1+）自动解析最新 GitHub Release、校验 `SHA256SUMS`、安全安装与卸载（拒绝覆盖 `.git` 开发目录与符号链接，macOS 自动读取系统代理并移除隔离属性，Windows 支持热替换运行中二进制并默认保留 `plugin_data`）。
 - **macOS 可选调试启动器（`Antigravity (Statusline).app`，参考 `agy-zh-pack` PR #9 / `5d8b996`）**：支持在 `Settings → 语言与调试启动` 与 `install.sh` 中一键创建或移除位于 `~/Applications` 的纯 shell 轻量启动器（复制原版图标、`LSUIElement=true`，不改 `Antigravity.app` 本体与签名），拖到程序坞即可冷启动直接携带 `--remote-debugging-port=0`；移除或卸载前自动调用 `lsregister -u` 从 LaunchServices 注销，并支持在面板内一键「显示」定位至访达。
 
@@ -152,7 +155,8 @@
 - 统一由实时引擎驱动右侧辅助面板，移除旧版 transcript 桥接代码。
 - 修复 Antigravity 重启后查找未加载对话、按模型列表匹配首页额度组、跟随系统明暗主题、`language_server` 断开后自动退出以及面板轮询同步等问题。
 
-[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.5...HEAD
+[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.6...HEAD
+[v0.5.6]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.5...v0.5.6
 [v0.5.5]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.4...v0.5.5
 [v0.5.4]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.3...v0.5.4
 [v0.5.3]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.2...v0.5.3
