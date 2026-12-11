@@ -31,14 +31,44 @@
 - **五标签页右侧面板（`AUX_PANE`）**：顶部常驻实时状态栏预览，下方提供 **Overview / Turns / Usage / Theme / Settings** 完整视图，支持点击上下文压缩节点查看完整压缩摘要。
 - **每日用量看板与历史补算**：7 / 30 / 全部（最长 400 天，>62 天自动按周合并）按模型堆叠柱状图、同步合并桌面端与 `agy CLI` 用量、6 类缓存未命中归因统计、单日「按次调用 / 按对话」下钻（支持来源/模型/未命中筛选与分页），以及按账号隔离的每周额度分段净变化、提早重置标记（`↺`）、按周期起点精算容量（`cap ≈`）与过往周期记录。
 - **分层外观定制**：8 套明暗双版配色（`Theme` 页每张卡片均为当前对话的实时预览）、3 种外形、4 种额度进度条、紧凑/完整信息密度与 4 种内联图标样式（不依赖外部图标字体）。
-- **可选中文界面**：集成 [agy-zh-pack](https://github.com/ncdeng/agy-zh-pack) 词典与翻译器 v12，支持主窗口与 Swarm 面板同步翻译；打开与关闭均**立刻生效**（关闭即时还原英文，无需刷新窗口），支持 `Ctrl+Option+E`（macOS）/ `Ctrl+Alt+E`（Windows）临时切回英文，报错信息悬停显示英文原文。
+- **可选中文界面**：集成 [agy-zh-pack](https://github.com/ncdeng/agy-zh-pack) 词典与翻译器 v15，支持主窗口与 Swarm 面板同步翻译；打开与关闭均**立刻生效**（关闭即时还原英文，无需刷新窗口），支持 `Ctrl+Option+E`（macOS）/ `Ctrl+Alt+E`（Windows）临时切回英文，报错信息悬停显示英文原文。
 - **跨平台重启与更新中心**：支持 macOS / Windows 调试模式重启与防误重启进程校验；内置 GitHub Releases 一键 `SHA256SUMS` 校验自更新，以及可选的词典与官方价格表在线同步。
 
 ---
 
 ## 快速安装
 
-从 [Releases](https://github.com/BlueOcean223/agy-statusline/releases/latest) 下载对应平台的压缩包，解压出 `agy-statusline/` 文件夹放入 Antigravity 插件目录，Antigravity 会自动加载：
+### 一行命令安装（推荐）
+
+脚本会自动获取最新 Release、校验 `SHA256SUMS` 并解压到 Antigravity 插件目录（macOS 自动移除隔离属性，不覆盖含 `.git` 的开发目录）；装好后 Antigravity 会自动加载，在右上角工具栏或插件菜单中打开 **Statusline** 即可使用右侧面板，后续更新可直接在 `Settings → 更新中心` 一键完成。
+
+- **macOS**（在「终端」运行，安装时可选在 `~/Applications` 创建带调试参数的启动器）：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/BlueOcean223/agy-statusline/main/install.sh | bash
+  ```
+- **Windows**（在 PowerShell 运行）：
+  ```powershell
+  irm https://raw.githubusercontent.com/BlueOcean223/agy-statusline/main/install.ps1 | iex
+  ```
+
+<details>
+<summary>卸载命令</summary>
+
+- **macOS**（自动注销并移除可选启动器，默认保留配置与历史用量数据）：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/BlueOcean223/agy-statusline/main/install.sh | bash -s -- uninstall
+  ```
+- **Windows**（默认保留配置与历史用量数据）：
+  ```powershell
+  $env:AGY_STATUSLINE_ACTION='uninstall'; irm https://raw.githubusercontent.com/BlueOcean223/agy-statusline/main/install.ps1 | iex
+  ```
+
+</details>
+
+<details>
+<summary>手动下载压缩包安装</summary>
+
+从 [Releases](https://github.com/BlueOcean223/agy-statusline/releases/latest) 下载对应平台的压缩包（附 `SHA256SUMS` 校验），解压出 `agy-statusline/` 文件夹放入 Antigravity 插件目录：
 
 | 平台 | 安装包 | 插件目录 |
 |---|---|---|
@@ -50,7 +80,7 @@
 > xattr -dr com.apple.quarantine ~/.gemini/config/plugins/agy-statusline
 > ```
 
-Release 页面附带 `SHA256SUMS` 供校验。装好后在 Antigravity 右上角插件菜单中打开 **Statusline** 即可使用右侧面板；后续有新版本可直接在 `Settings → 更新中心` 一键更新。
+</details>
 
 ---
 
@@ -59,7 +89,8 @@ Release 页面附带 `SHA256SUMS` 供校验。装好后在 Antigravity 右上角
 Antigravity 2.33.0 起，需要带 `--remote-debugging-port=0` 启动参数才能向主窗口注入状态栏和中文界面（不带参数时，右侧面板照常工作）。
 
 - **推荐方式**：打开右侧面板 `Settings`，点击 **「以调试模式重启 Antigravity」**（二次确认，支持 macOS 与 Windows），插件会自动退出并带参数重新拉起。
-- **可选自动策略**：在 `Settings` 的 **「未带调试端口启动时」** 可切换 `不处理（默认）`、`弹框询问` 或 `自动重开`。触发前会先核验主进程命令行确实缺少参数，避免端口繁忙时误重启。
+- **macOS 可选启动器**：可在 `install.sh` 安装时或 `Settings → 语言与调试启动 → macOS 调试启动器` 一键创建 `~/Applications/Antigravity (Statusline).app`（纯 shell 包装应用，复制原图标、不修改 `Antigravity.app` 本体与签名）。拖到程序坞代替原图标后，冷启动即直接携带调试参数生效；移除时会自动从 LaunchServices 注销。
+- **可选自动策略**：在 `Settings` 的 **「未带调试端口启动时」** 可切换 `不处理（默认）`、`询问` 或 `自动`。触发前会先核验主进程命令行确实缺少参数，避免端口繁忙时误重启。
 - **手动启动**：
   ```bash
   # macOS

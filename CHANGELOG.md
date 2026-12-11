@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 新增 (Added)
+- **一行命令安装与卸载脚本（`install.sh` / `install.ps1`）**：支持 macOS（`curl | bash`）与 Windows（PowerShell `irm | iex`，纯 ASCII 兼容 PowerShell 5.1+）自动解析最新 GitHub Release、校验 `SHA256SUMS`、安全安装与卸载（拒绝覆盖 `.git` 开发目录与符号链接，macOS 自动读取系统代理并移除隔离属性，Windows 支持热替换运行中二进制并默认保留 `plugin_data`）。
+- **macOS 可选调试启动器（`Antigravity (Statusline).app`，参考 `agy-zh-pack` PR #9 / `5d8b996`）**：支持在 `Settings → 语言与调试启动` 与 `install.sh` 中一键创建或移除位于 `~/Applications` 的纯 shell 轻量启动器（复制原版图标、`LSUIElement=true`，不改 `Antigravity.app` 本体与签名），拖到程序坞即可冷启动直接携带 `--remote-debugging-port=0`；移除或卸载前自动调用 `lsregister -u` 从 LaunchServices 注销，并支持在面板内一键「显示」定位至访达。
+
 ## [v0.5.5] - 2026-12-09
 
 ### 新增 (Added)

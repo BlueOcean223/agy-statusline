@@ -426,6 +426,35 @@ fn handle_client(stream: TcpStream, ui_token: String) {
                 send_response(stream, 500, "application/json", &out);
             }
         },
+        ("POST", "/api/mac-launcher/create") => match relaunch::create_mac_launcher(&plugin_data) {
+            Ok(launcher) => {
+                let out = serde_json::to_vec(&json!({ "ok": true, "launcher": launcher })).unwrap_or_default();
+                send_response(stream, 200, "application/json", &out);
+            }
+            Err(e) => {
+                let out = serde_json::to_vec(&json!({ "ok": false, "error": e })).unwrap_or_default();
+                send_response(stream, 500, "application/json", &out);
+            }
+        },
+        ("POST", "/api/mac-launcher/remove") => match relaunch::remove_mac_launcher(&plugin_data) {
+            Ok(launcher) => {
+                let out = serde_json::to_vec(&json!({ "ok": true, "launcher": launcher })).unwrap_or_default();
+                send_response(stream, 200, "application/json", &out);
+            }
+            Err(e) => {
+                let out = serde_json::to_vec(&json!({ "ok": false, "error": e })).unwrap_or_default();
+                send_response(stream, 500, "application/json", &out);
+            }
+        },
+        ("POST", "/api/mac-launcher/reveal") => match relaunch::reveal_mac_launcher() {
+            Ok(()) => {
+                send_response(stream, 200, "application/json", br#"{"ok":true}"#);
+            }
+            Err(e) => {
+                let out = serde_json::to_vec(&json!({ "ok": false, "error": e })).unwrap_or_default();
+                send_response(stream, 500, "application/json", &out);
+            }
+        },
         ("POST", "/_sidecar/get-conversation-metadata") => {
             let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let cid = payload.get("conversationId").and_then(Value::as_str).unwrap_or("");

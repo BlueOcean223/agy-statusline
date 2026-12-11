@@ -31,14 +31,44 @@ Live in-page statusline · Usage analytics & per-call drill-down · 8 light/dark
 - **Five-Tab Auxiliary Pane (`AUX_PANE`)**: Sticky live statusline preview at the top with **Overview / Turns / Usage / Theme / Settings** tabs below, including an on-demand context compaction checkpoint viewer.
 - **Usage Dashboard & History Backfill**: 7 / 30 / All-time (up to 400 days, automatically weekly-bucketed beyond 62 days) stacked model cost charts, unified Desktop + `agy CLI` spend tracking, 6-cause cache-miss analysis, per-day **Calls / By Conversation** drill-down (with source/model/miss filters & pagination), and per-account weekly quota period segmentation, early-reset detection (`↺`), cycle-start capacity (`cap ≈`), and past-cycle history.
 - **Layered Appearance Customization**: 8 light/dark palettes (rendered as live mini-bar cards in the `Theme` tab), 3 shapes, 4 quota meters, `compact` / `full` density, and 4 inline icon styles (zero external font downloads).
-- **Optional Chinese UI**: Bundles [agy-zh-pack](https://github.com/ncdeng/agy-zh-pack)'s dictionary & translator v12 with main-window + Swarm panel translation, **instant on/off switching** (restores original English without reloading), temporary English hotkey (`Ctrl+Option+E` on macOS / `Ctrl+Alt+E` on Windows, synced across windows & Swarm), and hover-for-English error tooltips.
+- **Optional Chinese UI**: Bundles [agy-zh-pack](https://github.com/ncdeng/agy-zh-pack)'s dictionary & translator v15 with main-window + Swarm panel translation, **instant on/off switching** (restores original English without reloading), temporary English hotkey (`Ctrl+Option+E` on macOS / `Ctrl+Alt+E` on Windows, synced across windows & Swarm), and hover-for-English error tooltips.
 - **Cross-Platform Relaunch & Self-Updater**: macOS & Windows debug-port relaunch with main-process flag checks to prevent false restarts; built-in GitHub Releases updater with `SHA256SUMS` verification & rollback, plus optional online sync of dictionary and official pricing data.
 
 ---
 
 ## Installation
 
-Download the archive for your platform from [Releases](https://github.com/BlueOcean223/agy-statusline/releases/latest) and extract the `agy-statusline/` folder into Antigravity's plugins directory. Antigravity loads it automatically:
+### One-Line Install (Recommended)
+
+The installer downloads the latest release, verifies `SHA256SUMS`, extracts into Antigravity's plugins folder (clearing macOS quarantine automatically and refusing to overwrite `.git` dev checkouts). Antigravity loads the plugin automatically — open **Statusline** from the top-right toolbar or Plugins menu. Future releases can be installed in one click from **Settings → Update Center**.
+
+- **macOS** (run in Terminal; optionally creates a debug-port Dock launcher in `~/Applications`):
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/BlueOcean223/agy-statusline/main/install.sh | bash
+  ```
+- **Windows** (run in PowerShell):
+  ```powershell
+  irm https://raw.githubusercontent.com/BlueOcean223/agy-statusline/main/install.ps1 | iex
+  ```
+
+<details>
+<summary>Uninstall Commands</summary>
+
+- **macOS** (also unregisters & removes the optional launcher; keeps config & usage history by default):
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/BlueOcean223/agy-statusline/main/install.sh | bash -s -- uninstall
+  ```
+- **Windows** (keeps config & usage history by default):
+  ```powershell
+  $env:AGY_STATUSLINE_ACTION='uninstall'; irm https://raw.githubusercontent.com/BlueOcean223/agy-statusline/main/install.ps1 | iex
+  ```
+
+</details>
+
+<details>
+<summary>Manual Archive Install</summary>
+
+Download the archive for your platform from [Releases](https://github.com/BlueOcean223/agy-statusline/releases/latest) (checksums in `SHA256SUMS`) and extract the `agy-statusline/` folder into Antigravity's plugins directory:
 
 | Platform | Package | Plugin Directory |
 |---|---|---|
@@ -50,7 +80,7 @@ Download the archive for your platform from [Releases](https://github.com/BlueOc
 > xattr -dr com.apple.quarantine ~/.gemini/config/plugins/agy-statusline
 > ```
 
-Checksums are published in `SHA256SUMS`. Once installed, open **Statusline** from Antigravity's top-right Plugins menu. Future releases can be installed in one click from **Settings → Update Center**.
+</details>
 
 ---
 
@@ -58,8 +88,9 @@ Checksums are published in `SHA256SUMS`. Once installed, open **Statusline** fro
 
 Starting with Antigravity 2.33.0, injecting scripts into the main window over CDP requires launching Antigravity with `--remote-debugging-port=0`. (Without this flag, the side pane still works normally.)
 
-- **Easiest way**: Open the side pane's **Settings** tab and click **Restart Antigravity in Debug Mode** (two-click confirmation; supported on both macOS and Windows).
-- **Optional auto-handling**: Under **When launched without a debug port**, choose `Never (default)`, `Ask`, or `Auto relaunch`. Before acting, the sidecar checks the running main process command line to confirm the flag is genuinely absent, avoiding restarts when the port is merely busy.
+- **Easiest way**: Open the side pane's **Settings** tab and click **Restart Antigravity with debug port** (confirmed modal; supported on both macOS and Windows).
+- **Optional macOS Dock launcher**: Create `~/Applications/Antigravity (Statusline).app` during `install.sh` or in **Settings → Language & Debug Launch → macOS debug launcher** (a lightweight shell-wrapper bundle copying Antigravity's icon without modifying `Antigravity.app` or its code signature). Drag it to your Dock so cold launches include `--remote-debugging-port=0` directly; removing it unregisters cleanly from LaunchServices.
+- **Optional auto-handling**: Under **When launched without debug port**, choose `Ignore (default)`, `Ask`, or `Auto`. Before acting, the sidecar checks the running main process command line to confirm the flag is genuinely absent, avoiding restarts when the port is merely busy.
 - **Manual launch**:
   ```bash
   # macOS

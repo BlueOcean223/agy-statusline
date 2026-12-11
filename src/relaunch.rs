@@ -25,6 +25,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const DEBUG_ARG: &str = "--remote-debugging-port=0";
+pub const MAC_LAUNCHER_NAME: &str = "Antigravity (Statusline).app";
+#[cfg(any(target_os = "macos", test))]
+const MAC_LAUNCHER_EXEC: &str = "agy-statusline-launcher";
+#[cfg(any(target_os = "macos", test))]
+const MAC_LAUNCHER_BUNDLE_ID: &str = "io.github.blueocean223.agy-statusline.launcher";
+#[cfg(target_os = "macos")]
+const LSREGISTER: &str =
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 /// Short debounce before the process check. The sidecar starts well after Antigravity has written
 /// `DevToolsActivePort`, and the command-line check (`NoFlag`) is the real guard against restarts,
 /// so a long wait only delays the prompt.
@@ -651,7 +659,261 @@ pub fn status_json(plugin_data: &Path) -> Value {
         "target": target_app(),
         "lastRelaunchAt": st.last_relaunch_at,
         "lastFlag": st.last_flag,
+        "launcher": mac_launcher_status_json(),
     })
+}
+
+// ---------------------------------------------------------------- macOS optional debug launcher
+
+#[cfg(target_os = "macos")]
+fn mac_launcher_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join("Applications").join(MAC_LAUNCHER_NAME))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_launcher_installed_at(launcher: &Path) -> bool {
+    launcher.join("Contents/Info.plist").is_file() && launcher.join("Contents/MacOS").join(MAC_LAUNCHER_EXEC).is_file()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_mac_launcher_plist(has_icon: bool) -> String {
+    let icon_entry = if has_icon { "  <key>CFBundleIconFile</key>\n  <string>icon.icns</string>\n" } else { "" };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+           <key>CFBundleName</key>\n\
+           <string>Antigravity (Statusline)</string>\n\
+           <key>CFBundleDisplayName</key>\n\
+           <string>Antigravity (Statusline)</string>\n\
+           <key>CFBundleIdentifier</key>\n\
+           <string>{MAC_LAUNCHER_BUNDLE_ID}</string>\n\
+           <key>CFBundleVersion</key>\n\
+           <string>1</string>\n\
+           <key>CFBundleShortVersionString</key>\n\
+           <string>1.0</string>\n\
+           <key>CFBundlePackageType</key>\n\
+           <string>APPL</string>\n\
+           <key>CFBundleExecutable</key>\n\
+           <string>{MAC_LAUNCHER_EXEC}</string>\n\
+         {icon_entry}\
+           <key>LSMinimumSystemVersion</key>\n\
+           <string>13.0</string>\n\
+           <key>LSUIElement</key>\n\
+           <true/>\n\
+           <key>NSHighResolutionCapable</key>\n\
+           <true/>\n\
+         </dict>\n\
+         </plist>\n"
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_mac_launcher_script(custom_app: Option<&str>) -> String {
+    let mut lines = vec![
+        "#!/bin/sh".to_string(),
+        "unset ELECTRON_RUN_AS_NODE ELECTRON_NO_ATTACH_CONSOLE NODE_OPTIONS NODE_PATH".to_string(),
+    ];
+    let custom = custom_app.filter(|p| {
+        !p.is_empty()
+            && !p.contains('\n')
+            && !p.contains('\r')
+            && *p != "/Applications/Antigravity.app"
+            && !p.ends_with("/Applications/Antigravity.app")
+    });
+    if let Some(p) = custom {
+        lines.push(format!("APP={}", shell_single_quote(p)));
+        lines.push("[ -d \"$APP\" ] || APP=\"/Applications/Antigravity.app\"".to_string());
+    } else {
+        lines.push("APP=\"/Applications/Antigravity.app\"".to_string());
+    }
+    lines.push("[ -d \"$APP\" ] || APP=\"$HOME/Applications/Antigravity.app\"".to_string());
+    lines.push("[ -d \"$APP\" ] || APP=\"Antigravity\"".to_string());
+    lines.push(format!("exec /usr/bin/open -a \"$APP\" --args {DEBUG_ARG}"));
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+#[cfg(target_os = "macos")]
+fn run_lsregister(flag: &str, launcher: &Path) {
+    if Path::new(LSREGISTER).is_file() {
+        let _ = Command::new(LSREGISTER)
+            .args([flag])
+            .arg(launcher)
+            .env_clear()
+            .envs(clean_env())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn create_mac_launcher_at(app_path: Option<&Path>, launcher: &Path, register: bool) -> Result<bool, String> {
+    if launcher.file_name().and_then(|n| n.to_str()) != Some(MAC_LAUNCHER_NAME) {
+        return Err("invalid launcher bundle name".into());
+    }
+    if let Ok(meta) = fs::symlink_metadata(launcher)
+        && meta.file_type().is_symlink()
+    {
+        return Err("launcher path is a symlink; refusing to overwrite".into());
+    }
+    let contents = launcher.join("Contents");
+    let macos_dir = contents.join("MacOS");
+    let res_dir = contents.join("Resources");
+    fs::create_dir_all(&macos_dir).map_err(|e| format!("create launcher Contents/MacOS: {e}"))?;
+    fs::create_dir_all(&res_dir).map_err(|e| format!("create launcher Contents/Resources: {e}"))?;
+
+    let icon_dst = res_dir.join("icon.icns");
+    let icon_src = app_path.map(|p| p.join("Contents/Resources/icon.icns")).filter(|p| p.is_file());
+    let has_icon = if let Some(src) = icon_src {
+        fs::copy(&src, &icon_dst).map_err(|e| format!("copy Antigravity icon: {e}"))?;
+        true
+    } else {
+        let _ = fs::remove_file(&icon_dst);
+        false
+    };
+
+    let plist = build_mac_launcher_plist(has_icon);
+    fs::write(contents.join("Info.plist"), plist).map_err(|e| format!("write Info.plist: {e}"))?;
+
+    let script = build_mac_launcher_script(app_path.and_then(|p| p.to_str()));
+    let bin_path = macos_dir.join(MAC_LAUNCHER_EXEC);
+    fs::write(&bin_path, script).map_err(|e| format!("write launcher script: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod launcher script: {e}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    if register {
+        let _ = Command::new("/usr/bin/touch")
+            .arg(launcher)
+            .env_clear()
+            .envs(clean_env())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        run_lsregister("-f", launcher);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = register;
+    Ok(has_icon)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn remove_mac_launcher_at(launcher: &Path, unregister: bool) -> Result<bool, String> {
+    if launcher.file_name().and_then(|n| n.to_str()) != Some(MAC_LAUNCHER_NAME) {
+        return Err("invalid launcher bundle name".into());
+    }
+    let meta = match fs::symlink_metadata(launcher) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("stat launcher: {e}")),
+    };
+    if meta.file_type().is_symlink() {
+        return Err("launcher path is a symlink; refusing to delete".into());
+    }
+    #[cfg(target_os = "macos")]
+    if unregister {
+        run_lsregister("-u", launcher);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = unregister;
+    fs::remove_dir_all(launcher).map_err(|e| format!("remove launcher: {e}"))?;
+    Ok(true)
+}
+
+pub fn mac_launcher_status_json() -> Value {
+    #[cfg(target_os = "macos")]
+    {
+        let path = mac_launcher_path();
+        let installed = path.as_deref().is_some_and(mac_launcher_installed_at);
+        json!({
+            "supported": true,
+            "installed": installed,
+            "name": MAC_LAUNCHER_NAME,
+            "path": path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        json!({
+            "supported": false,
+            "installed": false,
+            "name": MAC_LAUNCHER_NAME,
+            "path": "",
+        })
+    }
+}
+
+pub fn create_mac_launcher(plugin_data: &Path) -> Result<Value, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let launcher = mac_launcher_path().ok_or_else(|| "无法定位用户主目录".to_string())?;
+        let app = target_app().map(PathBuf::from);
+        let has_icon = create_mac_launcher_at(app.as_deref(), &launcher, true)?;
+        append_log(plugin_data, &format!("created macOS launcher: {} (icon={has_icon})", launcher.display()));
+        Ok(mac_launcher_status_json())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = plugin_data;
+        Err("macOS launcher is only supported on macOS".into())
+    }
+}
+
+pub fn remove_mac_launcher(plugin_data: &Path) -> Result<Value, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let launcher = mac_launcher_path().ok_or_else(|| "无法定位用户主目录".to_string())?;
+        let removed = remove_mac_launcher_at(&launcher, true)?;
+        append_log(plugin_data, &format!("removed macOS launcher: {} (existed={removed})", launcher.display()));
+        Ok(mac_launcher_status_json())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = plugin_data;
+        Err("macOS launcher is only supported on macOS".into())
+    }
+}
+
+pub fn reveal_mac_launcher() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let launcher = mac_launcher_path().ok_or_else(|| "无法定位用户主目录".to_string())?;
+        if !mac_launcher_installed_at(&launcher) {
+            return Err("启动器尚未创建".into());
+        }
+        let status = Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&launcher)
+            .env_clear()
+            .envs(clean_env())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("open Finder: {e}"))?;
+        if !status.success() {
+            return Err(format!("Finder reveal exited with {status}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("macOS launcher is only supported on macOS".into())
+    }
 }
 
 #[cfg(test)]
@@ -717,5 +979,61 @@ mod tests {
 /Applications/Antigravity.app/Contents/MacOS/Antigravity
 ";
         assert_eq!(classify_macos_ps("/Applications/Antigravity.app", ps_without_flag), LaunchFlag::NoFlag);
+    }
+
+    #[test]
+    fn mac_launcher_create_and_remove_in_temp_dir() {
+        let base = std::env::temp_dir().join(format!("agy-launcher-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_app = base.join("Custom Apps").join("Antigravity Beta.app");
+        let fake_res = fake_app.join("Contents/Resources");
+        fs::create_dir_all(&fake_res).unwrap();
+        fs::write(fake_res.join("icon.icns"), b"FAKE-ICNS").unwrap();
+
+        let launcher = base.join("Applications").join(MAC_LAUNCHER_NAME);
+        assert!(!mac_launcher_installed_at(&launcher));
+
+        let has_icon = create_mac_launcher_at(Some(&fake_app), &launcher, false).unwrap();
+        assert!(has_icon);
+        assert!(mac_launcher_installed_at(&launcher));
+        assert_eq!(fs::read(launcher.join("Contents/Resources/icon.icns")).unwrap(), b"FAKE-ICNS");
+
+        let plist = fs::read_to_string(launcher.join("Contents/Info.plist")).unwrap();
+        assert!(plist.contains("<key>LSUIElement</key>"));
+        assert!(plist.contains("<key>CFBundleIconFile</key>"));
+        assert!(plist.contains(MAC_LAUNCHER_BUNDLE_ID));
+
+        let script = fs::read_to_string(launcher.join("Contents/MacOS").join(MAC_LAUNCHER_EXEC)).unwrap();
+        assert!(script.contains("unset ELECTRON_RUN_AS_NODE"));
+        assert!(script.contains("Antigravity Beta.app"));
+        assert!(script.contains("exec /usr/bin/open -a \"$APP\" --args --remote-debugging-port=0"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                fs::metadata(launcher.join("Contents/MacOS").join(MAC_LAUNCHER_EXEC)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111);
+        }
+
+        // Rebuilding without an icon removes stale icon.icns and omits CFBundleIconFile.
+        let has_icon_2 = create_mac_launcher_at(None, &launcher, false).unwrap();
+        assert!(!has_icon_2);
+        assert!(!launcher.join("Contents/Resources/icon.icns").exists());
+        let plist_2 = fs::read_to_string(launcher.join("Contents/Info.plist")).unwrap();
+        assert!(!plist_2.contains("<key>CFBundleIconFile</key>"));
+
+        assert!(remove_mac_launcher_at(&launcher, false).unwrap());
+        assert!(!launcher.exists());
+        assert!(!remove_mac_launcher_at(&launcher, false).unwrap());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mac_launcher_rejects_unexpected_bundle_name() {
+        let wrong = std::env::temp_dir().join("NotTheLauncher.app");
+        assert!(create_mac_launcher_at(None, &wrong, false).is_err());
+        assert!(remove_mac_launcher_at(&wrong, false).is_err());
     }
 }

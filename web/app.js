@@ -1874,7 +1874,9 @@
     const rlMode = c.relaunch_mode || 'never';
     const ctxVal = Number(c.context_limit_override) || 0;
     const isPresetCtx = CTX_PRESETS.some(([v]) => v === ctxVal);
-    const shortcutKey = /Mac/i.test(navigator.platform || navigator.userAgent) ? 'Ctrl+Option+E' : 'Ctrl+Alt+E';
+    const isMac = /Mac/i.test(navigator.platform || navigator.userAgent);
+    const shortcutKey = isMac ? 'Ctrl+Option+E' : 'Ctrl+Alt+E';
+    const showMacLauncher = liveStatus?.relaunch?.launcher ? !!liveStatus.relaunch.launcher.supported : isMac;
 
     const ctxControlHtml = isPresetCtx
       ? `<div class="pill-seg">
@@ -1985,6 +1987,17 @@
           </div>
         </div>
         ${openTip === 'rl' ? `<div class="tip-drawer">${tr('先核验主进程命令行确实未带 --remote-debugging-port 再触发，防止端口短暂繁忙时误重启 Antigravity。', 'Verifies the main process command line truly lacks --remote-debugging-port before prompting or relaunching.')}</div>` : ''}
+
+        ${showMacLauncher ? `
+        <div class="item" id="mac-launcher-row">
+          <div class="item-info">
+            <div class="item-title">${tr('macOS 调试启动器', 'macOS debug launcher')} ${tipBtn('launcher')}</div>
+            <div class="item-sub" id="mac-launcher-sub">${tr('正在检测启动器状态…', 'Checking launcher status…')}</div>
+          </div>
+          <div id="mac-launcher-btns" class="btn-group"></div>
+        </div>
+        ${openTip === 'launcher' ? `<div class="tip-drawer">${tr('在 ~/Applications 生成纯 shell 包装的轻量应用「Antigravity (Statusline).app」（复制原版图标，不修改 Antigravity.app 本体，不影响签名与自动更新）。拖到程序坞代替原图标后，冷启动即直接携带 --remote-debugging-port=0，无需等待 3 秒后自动重开；移除时会先从 LaunchServices 注销，不留残留记录。', 'Creates a lightweight shell-wrapper app ("Antigravity (Statusline).app") in ~/Applications with Antigravity\'s icon without modifying Antigravity.app itself (preserves code signature & auto-updates). Drag it to your Dock so cold launches include --remote-debugging-port=0 directly; removing unregisters it cleanly from LaunchServices.')}</div>` : ''}
+        ` : ''}
 
         <div class="item">
           <div class="item-info">
@@ -2119,9 +2132,95 @@
     $('btn-sync-data')?.addEventListener('click', onSyncDataClick);
 
     renderHealthBanner();
+    renderMacLauncher();
     renderUpdateCenter();
     updateLiveStatus();
     if (!updateStatus) refreshUpdateStatus();
+  }
+
+  let launcherBusy = false;
+  let launcherNotice = null;
+
+  function renderMacLauncher() {
+    const row = $('mac-launcher-row');
+    const sub = $('mac-launcher-sub');
+    const btns = $('mac-launcher-btns');
+    if (!row || !sub || !btns) return;
+    const info = liveStatus?.relaunch?.launcher;
+    if (info && !info.supported) {
+      row.classList.add('hidden');
+      return;
+    }
+    row.classList.remove('hidden');
+    const installed = !!info?.installed;
+    sub.classList.toggle('err', !!launcherNotice?.err);
+    if (launcherNotice) {
+      sub.textContent = launcherNotice.text;
+    } else if (!info) {
+      sub.textContent = tr('正在检测启动器状态…', 'Checking launcher status…');
+    } else if (installed) {
+      sub.textContent = tr(
+        `已创建：~/Applications/${info.name || 'Antigravity (Statusline).app'}（拖到程序坞即可）`,
+        `Installed: ~/Applications/${info.name || 'Antigravity (Statusline).app'} (drag to Dock)`
+      );
+    } else {
+      sub.textContent = tr(
+        '在 ~/Applications 生成轻量启动器，从程序坞打开即可直接生效',
+        'Creates a lightweight launcher in ~/Applications for one-step Dock launches'
+      );
+    }
+
+    if (!info) {
+      btns.innerHTML = '';
+      return;
+    }
+    if (installed) {
+      btns.innerHTML = `
+        <button type="button" id="btn-launcher-reveal" class="pill-btn sm" ${launcherBusy ? 'disabled' : ''}>${tr('显示', 'Reveal')}</button>
+        <button type="button" id="btn-launcher-remove" class="pill-btn sm err" ${launcherBusy ? 'disabled' : ''}>${launcherBusy ? tr('处理中…', 'Working…') : tr('移除', 'Remove')}</button>
+      `;
+      $('btn-launcher-reveal')?.addEventListener('click', () => onMacLauncherAction('reveal'));
+      $('btn-launcher-remove')?.addEventListener('click', () => onMacLauncherAction('remove'));
+    } else {
+      btns.innerHTML = `<button type="button" id="btn-launcher-create" class="pill-btn sm pri" ${launcherBusy ? 'disabled' : ''}>${launcherBusy ? tr('创建中…', 'Creating…') : tr('创建', 'Create')}</button>`;
+      $('btn-launcher-create')?.addEventListener('click', () => onMacLauncherAction('create'));
+    }
+  }
+
+  async function onMacLauncherAction(action) {
+    if (launcherBusy) return;
+    launcherBusy = true;
+    launcherNotice = null;
+    renderMacLauncher();
+    try {
+      const res = await postJson(`/api/mac-launcher/${action}`, {});
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || !j.ok) throw new Error(j.error || 'HTTP ' + res.status);
+      if (j.launcher) {
+        if (!liveStatus) liveStatus = {};
+        if (!liveStatus.relaunch) liveStatus.relaunch = {};
+        liveStatus.relaunch.launcher = j.launcher;
+      }
+      if (action === 'create') {
+        launcherNotice = {
+          text: tr('已创建到 ~/Applications，点「显示」可直接拖到程序坞', 'Created in ~/Applications — click Reveal to drag it to your Dock'),
+          err: false,
+        };
+      } else if (action === 'remove') {
+        launcherNotice = {
+          text: tr('已注销并移除启动器', 'Unregistered and removed launcher'),
+          err: false,
+        };
+      }
+    } catch (e) {
+      launcherNotice = {
+        text: tr('操作失败：', 'Failed: ') + (e.message || String(e)),
+        err: true,
+      };
+    } finally {
+      launcherBusy = false;
+      renderMacLauncher();
+    }
   }
 
   function renderHealthBanner() {
@@ -2458,6 +2557,7 @@
         enBtn.textContent = j.zhPaused ? tr('切回中文', 'Resume ZH') : tr('临时英文', 'Pause ZH');
       }
       renderHealthBanner();
+      renderMacLauncher();
     } catch (e) {
       if (wrap) wrap.innerHTML = `<div class="diag-card">${tr(`暂时无法读取运行状态（${esc(e.message || '连接失败')}），恢复后会自动刷新`, `Unable to read live status (${esc(e.message || 'connection failed')}); will retry automatically`)}</div>`;
     }

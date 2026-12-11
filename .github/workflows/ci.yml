@@ -29,6 +29,23 @@ jobs:
         run: for f in web/*.js i18n/translator.js; do node --check "$f"; done
       - name: JSON manifests
         run: for f in plugin.json hooks.json sidecars/*/sidecar.json i18n/*.json; do python3 -m json.tool "$f" > /dev/null; done
+      - name: Installer scripts
+        run: |
+          bash -n install.sh
+          python3 - <<'PY'
+          import pathlib, re
+          sh = pathlib.Path("install.sh").read_bytes()
+          assert b"\r" not in sh, "install.sh must use LF line endings"
+          assert not re.search(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]", sh.decode("utf-8")), \
+              "install.sh must brace ${var} before non-ASCII chars (macOS bash 3.2)"
+          ps_bytes = pathlib.Path("install.ps1").read_bytes()
+          assert b"\r" not in ps_bytes, "install.ps1 must use LF line endings"
+          assert all(b < 128 for b in ps_bytes), "install.ps1 must be ASCII-only for PowerShell 5.1"
+          ps = ps_bytes.decode("ascii")
+          for i, line in enumerate(ps.splitlines(), 1):
+              code = line.split("#", 1)[0]
+              assert not re.search(r"\bexit\b", code, re.IGNORECASE), f"install.ps1:{i} must not use exit"
+          PY
 
   test:
     name: Clippy and tests (${{ matrix.os }})
@@ -45,3 +62,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: PowerShell syntax (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: |
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
