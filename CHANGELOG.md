@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [v0.5.7] - 2026-12-12
+
 ### 改进与修复 (Fixed & Improved)
 - **修复用量表格表头吸顶后上方漏出滚动内容（#11）**：`.u-table-wrap` 与 `.sub-tbl-wrap` 去掉顶部内边距，使 `position: sticky` 的表头贴住滚动容器顶端；表头底部改由表头自身画一条分隔线（首行不再画上边框，避免未滚动时出现双线），被半遮住的行不再看起来像与表头重叠。
 - **修复「圆环」额度进度条外侧出现方框（#12）**：额度圆环的 class 由 `meter ring` 改为 `meter donut`，不再命中 Antigravity 页面中 Tailwind 的 `.ring` 工具类（1px `box-shadow` 描边）。
@@ -161,7 +163,8 @@
 - 统一由实时引擎驱动右侧辅助面板，移除旧版 transcript 桥接代码。
 - 修复 Antigravity 重启后查找未加载对话、按模型列表匹配首页额度组、跟随系统明暗主题、`language_server` 断开后自动退出以及面板轮询同步等问题。
 
-[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.6...HEAD
+[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.7...HEAD
+[v0.5.7]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.6...v0.5.7
 [v0.5.6]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.5...v0.5.6
 [v0.5.5]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.4...v0.5.5
 [v0.5.4]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.3...v0.5.4
