@@ -4,7 +4,8 @@
 //!
 //! CDP is used for painting and i18n only. The page script (`web/bar.js`) has no data logic:
 //! it mounts a bar above every chat input, exposes which conversation each input belongs to
-//! (`__agyBar.panes()`, polled every second), and renders whatever JSON the engine pushes.
+//! (`__agyBar.panes()`, polled every second, and reported at once through the `__agyBarPanes`
+//! binding when that set changes), and renders whatever JSON the engine pushes.
 //!
 //! Antigravity 2.33+ only opens the debugging port when launched with `--remote-debugging-port`;
 //! the port is then written to `<userData>/DevToolsActivePort`.
@@ -33,6 +34,9 @@ const MAIN_I18N_OPTS: &str = r#"{"noMissing":true}"#;
 const SWARM_I18N_OPTS: &str = r##"{"noMissing":true,"exclude":["[data-testid=\"swarm-message\"]","[data-testid=\"swarm-running-activity\"]","[data-testid=\"swarm-member-chip\"]",".o2-runt",".o2-thg",".o2-thn",".msg-body","#swarm-title","#raw"],"allow":["[data-testid=\"swarm-message-more\"]",".o2-thn > span","[data-testid=\"swarm-filters\"] option","[data-testid=\"swarm-channel-filter\"] option"],"rules":[["^From (\\S+)$","来自 $1"],["^To (@?\\S+)$","发给 $1"]]}"##;
 
 const ASK_BINDING: &str = "__agyZhAsk";
+/// The bar calls `window.__agyBarPanes(json)` as soon as the set of conversations on screen
+/// changes, so a conversation switch does not wait for the next [`POLL_EVERY`] poll.
+const PANES_BINDING: &str = "__agyBarPanes";
 const POLL_EVERY: Duration = Duration::from_millis(1000);
 const PANEL_CHECK_SECS: u64 = 30;
 const PANEL_MAX_TRIES: u32 = 6;
@@ -352,6 +356,22 @@ impl Page {
     }
 }
 
+/// Records the conversation ids page `id` shows; wakes the live loop when they changed.
+fn set_page_panes(id: &str, panes: Vec<String>, shared: &SharedRef) {
+    let changed = shared
+        .0
+        .lock()
+        .map(|mut s| s.panes.insert(id.to_string(), panes.clone()).as_ref() != Some(&panes))
+        .unwrap_or(false);
+    if changed {
+        wake(shared);
+    }
+}
+
+fn pane_ids(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect()
+}
+
 /// Handles `window.__agyZhAsk(...)` calls from translator v15 (e.g. Ctrl+Alt+E temporary English toggle).
 fn handle_ask_binding(origin_id: &str, payload: &str, shared: &SharedRef) {
     let Ok(v) = serde_json::from_str::<Value>(payload) else { return };
@@ -374,6 +394,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
     page.send("Page.enable", json!({}))?;
     let _ = page.send("Runtime.enable", json!({}));
     let _ = page.send("Runtime.addBinding", json!({ "name": ASK_BINDING }));
+    let _ = page.send("Runtime.addBinding", json!({ "name": PANES_BINDING }));
     // Survives reloads and navigations; the evaluate below covers the already-loaded document.
     page.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": BAR_JS }))?;
     page.send("Runtime.evaluate", json!({ "expression": BAR_JS }))?;
@@ -427,6 +448,17 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                     handle_ask_binding(id, payload, shared);
                     continue;
                 }
+                if v["method"].as_str() == Some("Runtime.bindingCalled")
+                    && v["params"]["name"].as_str() == Some(PANES_BINDING)
+                    && let Some(payload) = v["params"]["payload"].as_str()
+                {
+                    // SSH remote windows never call it (their bar is a stub), but stay consistent
+                    // with the poll, which owns the remote flag.
+                    if !is_remote && let Ok(p) = serde_json::from_str::<Value>(payload) {
+                        set_page_panes(id, pane_ids(&p["panes"]), shared);
+                    }
+                    continue;
+                }
                 if zh_add_id.is_some() && v["id"].as_u64() == zh_add_id {
                     zh_add_id = None;
                     zh_script = v["result"]["identifier"].as_str().map(str::to_string);
@@ -458,20 +490,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                         }
                     } else {
                         is_remote = false;
-                        let panes: Vec<String> = r["panes"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|x| x.as_str().map(str::to_string))
-                            .collect();
-                        let changed = shared
-                            .0
-                            .lock()
-                            .map(|mut s| s.panes.insert(id.to_string(), panes.clone()).as_ref() != Some(&panes))
-                            .unwrap_or(false);
-                        if changed {
-                            wake(shared);
-                        }
+                        set_page_panes(id, pane_ids(&r["panes"]), shared);
                         // A reloaded page (or one not injected yet) has no data: push again.
                         if r["hasData"] != true {
                             pushed_rev = 0;

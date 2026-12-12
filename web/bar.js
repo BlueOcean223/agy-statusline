@@ -1,7 +1,8 @@
 // In-page statusline renderer, injected by `agy-statusline sidecar` over CDP and reused by the
 // side panel for its sticky live preview and Theme gallery cards.
 // No data logic lives here: the sidecar pushes ready-made numbers via window.__agyBar.update(payload)
-// and polls window.__agyBar.panes() to learn which conversation each chat input belongs to.
+// and polls window.__agyBar.panes() to learn which conversation each chat input belongs to; a
+// change of that set is also reported at once through the `__agyBarPanes` CDP binding.
 // Re-injecting replaces the previous instance cleanly.
 (function () {
   'use strict';
@@ -37,6 +38,23 @@
   let data = null;
   let paneIds = [];
   let timer = 0;
+  let observer = null;
+  let paneCheck = 0;
+  // Last full view of recently shown conversations. Switching back to one that the payload does
+  // not carry yet renders this snapshot at once instead of the model/quota-only fallback; its
+  // live parts (running state, subagent clocks, quota) are not drawn from it, see `build`.
+  const viewCache = new Map();
+  const VIEW_CACHE_MAX = 32;
+  const hasCalls = (v) => !!(v && v.main && v.main.calls);
+  const rememberViews = (payload) => {
+    const views = (payload && payload.views) || {};
+    for (const id of Object.keys(views)) {
+      viewCache.delete(id);
+      // A view without calls replaces nothing: the sidecar's answer wins over an older snapshot.
+      if (hasCalls(views[id])) viewCache.set(id, views[id]);
+    }
+    while (viewCache.size > VIEW_CACHE_MAX) viewCache.delete(viewCache.keys().next().value);
+  };
   const costlySeen = new Map();
 
   const isEn = (langOverride) => (langOverride || (data && data.opts && data.opts.lang)) === 'en';
@@ -211,7 +229,8 @@
       m.append(fill);
       return m;
     }
-    if (look.bars === 'ring') return ringEl(frac, 'meter ring');
+    // Not `ring`: the host page's Tailwind `.ring` utility draws a 1px box-shadow outline.
+    if (look.bars === 'ring') return ringEl(frac, 'meter donut');
     const box = el('span', 'cells');
     const on = Math.round(frac * 10);
     for (let i = 0; i < 10; i++) box.append(el('i', i < on ? 'on' : ''));
@@ -446,11 +465,12 @@
     return out;
   };
 
-  // Always occupies layout space when idle so starting/stopping generation never jumps lines.
-  const runSeg = (idle) => {
-    const s = el('span', 'seg k-run' + (idle ? ' idle' : ''));
-    if (idle) s.setAttribute('aria-hidden', 'true');
-    s.append(el('span', 'pulse'), el('span', 'tx', 'running'));
+  // state: 'run', 'idle' (a grey pill) or 'unknown' (a cached snapshot: hidden, keeps its space).
+  // All three are as wide as "running", so starting/stopping generation never re-wraps the line.
+  const runSeg = (state) => {
+    const s = el('span', 'seg k-run' + (state === 'run' ? '' : ' ' + state));
+    if (state === 'unknown') s.setAttribute('aria-hidden', 'true');
+    s.append(el('span', 'pulse'), el('span', 'tx', state === 'idle' ? 'idle' : 'running'));
     return s;
   };
 
@@ -614,11 +634,14 @@
     return g;
   };
 
-  // Wraps trailing status pills (`running` / subagent state) in a zero-basis flex slot so their
-  // skin margin/padding never forces an extra line wrap in narrow panes.
+  // Wraps trailing status pills in a zero-basis flex slot whose skin margin/padding never forces
+  // an extra line. The main line's `running` / `idle` pill gets `live`: its min-width makes it
+  // wrap to the next line as a whole instead of being clipped (it has the same width in every
+  // state, so this never changes the line count). Subagent row status keeps clipping, because its
+  // elapsed-time text grows while it runs.
   const fillSlot = (node) => {
     if (!node || !node.classList || (!node.classList.contains('k-run') && !node.classList.contains('sst'))) return node;
-    const f = el('span', 'fill');
+    const f = el('span', node.classList.contains('sst') ? 'fill' : 'fill live');
     f.append(node);
     return f;
   };
@@ -692,6 +715,14 @@
     const g = best || groups[0];
     return g ? g.buckets : [];
   };
+  // Current buckets for a cached view's quota: the group holding the same buckets, else the
+  // group of the selected model (what the fallback shows).
+  const freshQuota = (qs, box) => {
+    const ids = (qs || []).map((q) => q.bucketId).filter(Boolean);
+    const groups = (data && data.quotaGroups) || [];
+    const g = ids.length && groups.find((x) => ids.every((id) => (x.buckets || []).some((b) => b.bucketId === id)));
+    return g ? g.buckets : homeQuota(selectedModel(box));
+  };
 
   const build = (paneId, box, look, optsExtra) => {
     const previewCompact = !!(optsExtra && optsExtra.compactCard);
@@ -699,14 +730,18 @@
     const o = data.opts || {};
     const sg = o.seg || {};
     const on = (k) => sg[k] !== false;
-    const v = paneId && data.views ? data.views[paneId] : null;
+    let v = paneId && data.views ? data.views[paneId] : null;
+    // A conversation the payload does not carry yet (just switched to) is drawn from its cached
+    // snapshot. Only real bars (with a chat input) use it; side-panel previews pass their own payload.
+    const cached = !!(box && paneId && !(data.views && Object.hasOwn(data.views, paneId)) && viewCache.has(paneId));
+    if (cached) v = viewCache.get(paneId);
     const git = v && on('git') ? gitSeg(v.git, v.workspace, look) : null;
     if (!v || !v.main || !v.main.calls) {
       const items = [];
       const m = selectedModel(box);
       if (m && on('model')) items.push(seg('model', icon('model', look), [m]));
       items.push(git);
-      if (v && v.main && v.main.running && on('running')) items.push(runSeg(false));
+      if (v && v.main && on('running')) items.push(runSeg(v.main.running ? 'run' : 'idle'));
       items.push(...quotaSegs(homeQuota(m).filter(quotaOn(sg)), look));
       if (on('today') && data.today) items.push(seg('cost', icon('cost', look), [dim(fmtUsd(data.today) + ' today')]));
       return [line(items)].filter(Boolean);
@@ -720,9 +755,10 @@
       on('context') ? ctxSeg(a, look) : null,
       on('cache') ? cacheSeg(a, look) : null,
       on('cost') || showToday ? costSeg(v, showToday ? data.today : null, data.todayCli || 0, on('cost'), look, data.priceSource) : null,
-      !previewCompact && on('running') ? runSeg(!a.running) : null,
+      !previewCompact && on('running') ? runSeg(cached ? 'unknown' : a.running ? 'run' : 'idle') : null,
     ];
-    const l2 = [...callSegs(a, sg, look), ...quotaSegs((v.quota || []).filter(quotaOn(sg)), look)];
+    const quota = cached ? freshQuota(v.quota, box) : v.quota;
+    const l2 = [...callSegs(a, sg, look), ...quotaSegs((quota || []).filter(quotaOn(sg)), look)];
     const lines = [line(l1), line(l2)];
 
     if (!previewCompact && on('subagents') && Array.isArray(v.subs) && v.subs.length) {
@@ -737,7 +773,8 @@
           on('context') ? ctxSeg(s, look) : null,
           on('cache') ? cacheSeg(s, look) : null,
           on('cost') ? subCostSeg(s, look) : null,
-          on('running') || !s.running ? subStateSeg(s, look) : null,
+          // A cached running/waiting state may be long over; leave the cell empty until the push.
+          (on('running') || !s.running) && !(cached && s.running) ? subStateSeg(s, look) : null,
         ];
       });
       const hasCol = matrix.length ? matrix[0].map((_, c) => matrix.some((r) => r[c] != null)) : [];
@@ -821,19 +858,24 @@ ${PAL_CSS}
 .${BAR} .cells i.on{background:var(--kc)}
 .${BAR} .meter.thin{display:inline-block;width:32px;height:5px;border-radius:3px;background:var(--cell-off);overflow:hidden;margin-right:.22em}
 .${BAR} .meter.thin i{display:block;height:100%;border-radius:3px;background:var(--kc)}
-.${BAR} .meter.ring{display:inline-flex;width:13px;height:13px;margin-right:.18em}
-.${BAR} .meter.ring svg,.${BAR} .gauge svg{width:100%;height:100%;display:block;transform:rotate(-90deg)}
+.${BAR} .meter.donut{display:inline-flex;width:13px;height:13px;margin-right:.18em}
+.${BAR} .meter.donut svg,.${BAR} .gauge svg{width:100%;height:100%;display:block;transform:rotate(-90deg)}
 .${BAR} .trk{fill:none;stroke:var(--cell-off);stroke-width:3.6}
 .${BAR} .arc{fill:none;stroke:var(--kc);stroke-width:3.6;stroke-linecap:round}
 .${BAR} .pulse{width:7px;height:7px;border-radius:50%;background:var(--kc);margin-right:.42em;animation:agyBarPulse 1.2s ease-in-out infinite}
 @keyframes agyBarPulse{0%,100%{opacity:1}50%{opacity:.25}}
 .${BAR} .ln > .fill{display:flex;flex:1 1 0;min-width:0;max-width:max-content;overflow:hidden}
+.${BAR} .ln > .fill.live{min-width:max-content}
 .${BAR} .fill > .seg{flex-shrink:0}
 .${BAR}[data-skin="pill"] .ln > .fill:not(:first-child){margin-left:-5px}
 .${BAR}[data-skin="pill"] .ln > .fill:not(:first-child) > .seg{margin-left:5px}
 .${BAR}[data-skin="powerline"] .ln > .fill:not(:first-child){margin-left:-.3em}
 .${BAR}[data-skin="powerline"] .ln > .fill > .seg{margin-left:0}
-.${BAR} .seg.k-run.idle{visibility:hidden;pointer-events:none}
+.${BAR} .seg.k-run.unknown{visibility:hidden;pointer-events:none}
+.${BAR} .seg.k-run.idle{--kc:var(--k-muted)}
+.${BAR} .seg.k-run.idle .pulse{animation:none;opacity:.55}
+.${BAR} .seg.k-run:not(.sst) > .tx{display:inline-block}
+.${BAR} .seg.k-run:not(.sst) > .tx::before{content:"running";display:block;height:0;overflow:hidden;visibility:hidden}
 .${BAR} .ln.sub > .seg[data-col]{box-sizing:border-box}
 .${BAR} .ln.sub > .seg.ph::before{visibility:hidden}
 .${BAR} .ln.sub > .seg.ph{background:none!important;clip-path:none!important}
@@ -905,7 +947,11 @@ html[data-agy-hide-toolbar="1"] [data-testid="titlebar-extension-shortcut"][data
     const enabled = !data || !data.opts || data.opts.enabled !== false;
     const look = normLook(data && data.opts && data.opts.look);
     const list = bars();
-    paneIds = [...new Set(list.map((x) => x.id).filter(Boolean))].sort();
+    const ids = [...new Set(list.map((x) => x.id).filter(Boolean))].sort();
+    if (ids.join() !== paneIds.join() && typeof window.__agyBarPanes === 'function') {
+      try { window.__agyBarPanes(JSON.stringify({ panes: ids })); } catch (e) {}
+    }
+    paneIds = ids;
     for (const { bar, box, id } of list) {
       bar.hidden = !enabled;
       applyLookAttrs(bar, look, dark);
@@ -938,9 +984,27 @@ html[data-agy-hide-toolbar="1"] [data-testid="titlebar-extension-shortcut"][data
     window.removeEventListener('blur', onHide);
   };
 
+  // A conversation switch re-renders within ~100ms instead of waiting for the 1s tick. Mutations
+  // inside our own bars are ignored, and the check only rebuilds bars whose conversation changed.
+  const paneChanged = () => bars().some(({ bar, id }) => bar._fresh || bar._for !== id);
+  const onMutations = (records) => {
+    if (paneCheck) return;
+    const foreign = records.some((r) => {
+      const t = r.target.nodeType === 1 ? r.target : r.target.parentElement;
+      return !(t && t.closest && t.closest('.' + BAR + ', .' + TIP));
+    });
+    if (!foreign) return;
+    paneCheck = setTimeout(() => {
+      paneCheck = 0;
+      if (paneChanged()) render(false);
+    }, 100);
+  };
+
   const start = () => {
     bindTipListeners();
     render(true);
+    observer = new MutationObserver(onMutations);
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-cascade-id'] });
     let ticks = 0;
     timer = setInterval(() => {
       ticks++;
@@ -956,9 +1020,12 @@ html[data-agy-hide-toolbar="1"] [data-testid="titlebar-extension-shortcut"][data
   window.__agyBar = {
     PALETTES: Object.entries(PALETTE_DEFS).map(([id, [name, desc]]) => ({ id, name, desc, descEn: PALETTE_DESC_EN[id] || desc })),
     missExplain,
-    update(payload) { data = payload; render(true); },
+    update(payload) { data = payload; rememberViews(payload); render(true); },
     destroy() {
+      document.removeEventListener('DOMContentLoaded', start);
       clearInterval(timer);
+      clearTimeout(paneCheck);
+      if (observer) observer.disconnect();
       hideTip();
       unbindTipListeners();
       if (tip.el) tip.el.remove();

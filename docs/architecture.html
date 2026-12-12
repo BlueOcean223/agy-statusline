@@ -76,6 +76,7 @@
    (≤10ms, 不等回应)      │  ② CDP 画师：读 DevToolsActivePort，连主窗口
                          │     注入 web/bar.js（addScriptToEvaluateOnNewDocument + 立即执行一次）
                          │     每秒读 __agyBar.panes()：“我这里显示的是对话 X，手上有没有数据”
+                         │     切换对话时 bar.js 另经 __agyBarPanes binding 立即上报，不等下一次轮询
                          │     sidecar ──Runtime.evaluate──▶ __agyBar.update({...})
                          │
                          │  ③ 侧栏面板：/api/panel 由同一个引擎出数，顶部状态条也用 bar.js 画
