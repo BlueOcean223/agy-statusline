@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [v0.5.8] - 2026-12-13
+
 ### 改进与修复 (Fixed & Improved)
 - **适配 Antigravity 2.40.0（参考 `agy-zh-pack` v2.0.29–v2.0.32）**：
   - **只注入 Antigravity 主窗口，跳过内置浏览器页面**：2.40.0 的主窗口地址由 `https://127.0.0.1:<端口>/` 改为 `http://127.0.0.1:<端口>/`。原先 CDP 会注入调试端口上的所有页面（包括内置浏览器里打开的本地开发页面和任意网站）；现在 `src/cdp.rs` 只认本机后台的窗口：端口须属于 language_server（`ANTIGRAVITY_LS_ADDRESS`，或 `daemon/hub_*.json` 的文件名、`httpPort`、`httpsPort`），2.39 及以前的 `https` 主窗口和 2.40.0 的 `http` 主窗口都按端口核对。端口对不上的 `https://127.0.0.1` 页面（SSH 远程窗口，或内置浏览器里的本地 HTTPS 开发页面）先只读检查 `window.sshRemote.kind === 'ssh'`，是 SSH 远程窗口才注入，否则 60 秒内不再检查；比上游更严（上游对 https 一律放行）。没有发现文件、拿不到 HTTPS 端口时（2.35 以前的 language_server），https 页面照旧放行。调试端口通了 1 分钟仍认不出主窗口时，`Settings` 的 CDP 状态改为「no Antigravity main window recognized」，并在日志里记一次现有页面（本机页面只记源地址，其他网站只记协议）。
@@ -172,7 +174,8 @@
 - 统一由实时引擎驱动右侧辅助面板，移除旧版 transcript 桥接代码。
 - 修复 Antigravity 重启后查找未加载对话、按模型列表匹配首页额度组、跟随系统明暗主题、`language_server` 断开后自动退出以及面板轮询同步等问题。
 
-[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.7...HEAD
+[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.8...HEAD
+[v0.5.8]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.7...v0.5.8
 [v0.5.7]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.6...v0.5.7
 [v0.5.6]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.5...v0.5.6
 [v0.5.5]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.4...v0.5.5
