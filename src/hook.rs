@@ -36,3 +36,50 @@ pub fn run_hook() {
     let _ = io::stdout().write_all(out.as_bytes());
     let _ = io::stdout().flush();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lifecycle events the sidecar acts on (see `live::Engine::on_hook`); `run_hook` answers each.
+    const EVENTS: [&str; 4] = ["SessionStart", "PreInvocation", "PostInvocation", "Stop"];
+
+    /// `hooks.json` is read by Antigravity, not by this binary, so a malformed entry fails silently
+    /// at runtime (no live refresh after tool calls). Checks its shape: one named hook group with
+    /// an `enabled` flag and, per lifecycle event, a list of command entries running `bin/agy-statusline hook`.
+    #[test]
+    fn hooks_json_has_the_expected_shape() {
+        let v: Value = serde_json::from_str(include_str!("../hooks.json")).expect("hooks.json is valid JSON");
+        let groups = v.as_object().expect("top level is an object of named hook groups");
+        assert_eq!(groups.len(), 1, "one hook group");
+        let (name, group) = groups.iter().next().unwrap();
+        assert!(name.starts_with("agy-statusline"), "group named after the plugin: {name}");
+        let group = group.as_object().expect("hook group is an object");
+        assert_eq!(group.get("enabled"), Some(&Value::Bool(true)), "group has enabled: true");
+        let mut seen = Vec::new();
+        for (key, entries) in group {
+            if key == "enabled" {
+                continue;
+            }
+            assert!(EVENTS.contains(&key.as_str()), "unknown lifecycle event {key:?}");
+            seen.push(key.as_str());
+            let entries = entries.as_array().unwrap_or_else(|| panic!("{key}: a list of hook entries"));
+            assert!(!entries.is_empty(), "{key}: at least one entry");
+            for e in entries {
+                let e = e.as_object().unwrap_or_else(|| panic!("{key}: entry is an object"));
+                for field in e.keys() {
+                    assert!(["type", "command", "timeout"].contains(&field.as_str()), "{key}: unknown field {field:?}");
+                }
+                assert_eq!(e.get("type").and_then(Value::as_str), Some("command"), "{key}: type is command");
+                let cmd = e.get("command").and_then(Value::as_str).unwrap_or_default();
+                assert_eq!(cmd, r#""bin/agy-statusline" hook"#, "{key}: runs the plugin binary's hook subcommand");
+                let timeout = e.get("timeout").and_then(Value::as_u64);
+                assert!(timeout.is_some_and(|t| (1..=30).contains(&t)), "{key}: timeout in seconds, 1..=30");
+            }
+        }
+        seen.sort_unstable();
+        let mut want = EVENTS.to_vec();
+        want.sort_unstable();
+        assert_eq!(seen, want, "every lifecycle event the sidecar uses is hooked");
+    }
+}

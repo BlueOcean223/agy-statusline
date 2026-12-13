@@ -572,6 +572,15 @@
     const exp = expDate ? (isEn() ? ' (earliest exp ' + expDate + ')' : '（最近 ' + expDate + ' 到期）') : '';
     return isEn() ? '\nBanked resets: ' + total + ' available' + exp : '\n储备重置：' + total + ' 次可用' + exp;
   };
+  // Quota is read on demand (every 5 min after model use, hourly when idle), so say how old it is.
+  const quotaReadTip = () => {
+    const at = data && data.quotaAt;
+    if (!at) return '';
+    const d = new Date(at);
+    const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    return L('\n读数时间：' + hm + '（用过模型后约 5 分钟读一次，空闲时 1 小时一次）',
+      '\nRead at ' + hm + ' (every ~5 min after model use, hourly when idle)');
+  };
   const quotaSegs = (qs, look) => (qs || []).map((q) => {
     const key = q.used >= 0.9 ? 'crit' : q.used >= 0.7 ? 'warn' : 'quota';
     const parts = [meter(q.used, look), pct(q.used), fmtReset(q.resetMs)];
@@ -583,7 +592,7 @@
       L('已用 ', ' used: ') + (q.used * 100).toFixed(1) + '%' +
       (q.resetMs ? L('\n重置时间：', '\nResets at: ') + new Date(q.resetMs).toLocaleString() : '') +
       (q.pace != null ? L('\n相对匀速进度：', '\nPace vs even: ') + (q.pace > 0 ? '+' : '') + Math.round(q.pace * 100) + '%' : '') +
-      bankedTipFor(q.bucketId);
+      bankedTipFor(q.bucketId) + quotaReadTip();
     return seg(key, el('span', 'tag', label), parts, tipText);
   });
 
@@ -935,6 +944,34 @@ html[data-agy-hide-toolbar="1"] [data-testid="titlebar-extension-shortcut"][data
     });
   };
 
+  // Antigravity can float a small strip of its own (e.g. its quota / "% left" line) just above the
+  // input box, absolutely positioned so it takes no room, and it then covers the bottom line of the
+  // bar. When something inside the input box sticks out above its top edge, the bar keeps that much
+  // space below itself. Menus, popovers and anything taller than a strip are ignored, so opening the
+  // model menu does not move the bar. Checked at most once a second per bar.
+  const STRIP_MAX_H = 40;
+  const LIFT_MAX = 48;
+  const POPUP = '[role="menu"],[role="listbox"],[role="dialog"],[role="tooltip"],[data-radix-popper-content-wrapper]';
+  const fitAboveNative = (bar, box) => {
+    const now = Date.now();
+    if (bar._fitAt && now - bar._fitAt < 1000) return;
+    bar._fitAt = now;
+    let lift = 0;
+    if (!bar.hidden) {
+      const top = box.getBoundingClientRect().top;
+      let n = 0;
+      for (const e of box.querySelectorAll('*')) {
+        if (++n > 800) break;
+        const r = e.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1 || r.height > STRIP_MAX_H || r.top >= top - 1) continue;
+        if (e.closest(POPUP)) continue;
+        lift = Math.max(lift, top - r.top);
+      }
+    }
+    const want = lift >= 2 ? Math.min(Math.ceil(lift) + 2, LIFT_MAX) + 'px' : '';
+    if (bar.style.marginBottom !== want) bar.style.marginBottom = want;
+  };
+
   const render = (force) => {
     if (!document.body) return;
     if (!style.isConnected) (document.head || document.documentElement).appendChild(style);
@@ -955,6 +992,7 @@ html[data-agy-hide-toolbar="1"] [data-testid="titlebar-extension-shortcut"][data
     for (const { bar, box, id } of list) {
       bar.hidden = !enabled;
       applyLookAttrs(bar, look, dark);
+      fitAboveNative(bar, box);
       if (!force && !bar._fresh && bar._for === id) continue;
       bar._fresh = false;
       bar._for = id;

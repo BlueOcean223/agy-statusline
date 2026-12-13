@@ -634,5 +634,33 @@
   [
     "^Failed to load MCP servers: (.+)$",
     "加载 MCP 服务器失败：$1"
+  ],
+  [
+    "^Clone from This Computer$",
+    "从这台电脑克隆"
+  ],
+  [
+    "^Clone from (.+)$",
+    "从 $1 克隆"
+  ],
+  [
+    "^No cookies found for (\\S+) in Chrome\\.$",
+    "Chrome 里没有找到 $1 的 Cookie。"
+  ],
+  [
+    "^Out of quota · resets in (.+)$",
+    "额度已用完 · $1 后重置"
+  ],
+  [
+    "^Automation backlog \\((\\d+)\\)$",
+    "自动化积压（$1）"
+  ],
+  [
+    "^Retry loading sign-in for (.+)$",
+    "重新加载 $1 的登录"
+  ],
+  [
+    "^(\\d+)% left$",
+    "剩余 $1%"
   ]
 ]

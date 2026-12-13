@@ -9,6 +9,9 @@
 //!
 //! Antigravity 2.33+ only opens the debugging port when launched with `--remote-debugging-port`;
 //! the port is then written to `<userData>/DevToolsActivePort`.
+//!
+//! Only Antigravity's own windows are injected (see [`is_main_window`]): pages opened in the
+//! built-in browser, including local dev servers on `http://127.0.0.1:<port>/`, are left alone.
 
 use crate::config::SeasonTheme;
 use crate::http;
@@ -110,6 +113,61 @@ fn devtools_port() -> Option<u16> {
     let text = std::fs::read_to_string(devtools_port_file()?).ok()?;
     text.lines().next()?.trim().parse().ok()
 }
+
+/// The main window is served by the local language_server: `https://127.0.0.1:<port>/` up to
+/// Antigravity 2.39 (and for SSH remote windows), `http://127.0.0.1:<port>/` since 2.40.0. Local dev
+/// pages in the built-in browser are also `http://127.0.0.1:<port>/`, so an http page counts only
+/// when `is_hub_port` says its port is the language_server's.
+fn is_main_window(kind: &str, url: &str, mut is_hub_port: impl FnMut(u16) -> bool) -> bool {
+    if kind != "page" {
+        return false;
+    }
+    let (secure, rest) = if let Some(r) = url.strip_prefix("https://127.0.0.1:") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://127.0.0.1:") {
+        (false, r)
+    } else {
+        return false;
+    };
+    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let Ok(port) = rest[..digits].parse::<u16>() else { return false };
+    if !rest[digits..].is_empty() && !rest[digits..].starts_with('/') {
+        return false;
+    }
+    secure || is_hub_port(port)
+}
+
+/// Whether `port` is the language_server's HTTP port: the one the sidecar was started with
+/// (`ANTIGRAVITY_LS_ADDRESS`), or one with a `<app data>/daemon/hub_<port>.json` discovery file
+/// (only its existence is checked: the file holds a token). The port changes when it restarts.
+fn is_hub_port(port: u16) -> bool {
+    let env_port = std::env::var("ANTIGRAVITY_LS_ADDRESS")
+        .ok()
+        .and_then(|a| a.rsplit_once(':').and_then(|(_, p)| p.trim().parse::<u16>().ok()));
+    env_port == Some(port)
+        || crate::config::find_app_data_dir().join("daemon").join(format!("hub_{port}.json")).is_file()
+}
+
+/// What the debug port's other pages are, for the one-time "no main window" log line: the origin
+/// of loopback pages, only the scheme of anything else (no browsing history in the log).
+fn describe_pages(targets: &[Value]) -> String {
+    let list: Vec<String> = targets
+        .iter()
+        .filter(|t| t["type"].as_str() == Some("page"))
+        .map(|t| {
+            let url = t["url"].as_str().unwrap_or("");
+            let (scheme, rest) = url.split_once("://").unwrap_or((url, ""));
+            let host = rest.split('/').next().unwrap_or("");
+            let name = host.rsplit_once(':').map_or(host, |(h, _)| h);
+            if matches!(name, "127.0.0.1" | "localhost") { format!("{scheme}://{host}") } else { format!("{scheme}:") }
+        })
+        .collect();
+    if list.is_empty() { "none".into() } else { list.join(", ") }
+}
+
+/// The debug port answers but no main window was recognized for this long: most likely
+/// Antigravity changed its window address again, which the status line has to say.
+const NO_WINDOW_AFTER: Duration = Duration::from_secs(60);
 
 fn list_pages(port: u16) -> Option<Vec<Value>> {
     // 4s timeout avoids false port-down readings when the machine is temporarily busy.
@@ -237,6 +295,9 @@ pub fn run(shared: SharedRef) {
     let connected_frames: Arc<Mutex<HashSet<String>>> = Arc::default();
     let frame_fail_at: Arc<Mutex<HashMap<String, Instant>>> = Arc::default();
     let mut panel_checks: HashMap<String, PanelCheck> = HashMap::new();
+    // Since when the port answered without any main window attached (`None` while one is).
+    let mut no_window_since: Option<Instant> = Some(Instant::now());
+    let mut no_window_logged = false;
 
     loop {
         let panel_port = shared.0.lock().map(|s| s.panel_port).unwrap_or(0);
@@ -245,8 +306,9 @@ pub fn run(shared: SharedRef) {
             Some(port) => match list_pages(port) {
                 None => (false, format!("debugging port {port} not answering (stale DevToolsActivePort?)")),
                 Some(targets) => {
+                    let mut hub_ports: HashMap<u16, bool> = HashMap::new();
                     let mut seen_panels: HashSet<String> = HashSet::new();
-                    for t in targets {
+                    for t in &targets {
                         let kind = t["type"].as_str().unwrap_or("");
                         let url = t["url"].as_str().unwrap_or("");
                         let id = t["id"].as_str().unwrap_or("").to_string();
@@ -255,8 +317,8 @@ pub fn run(shared: SharedRef) {
                             continue;
                         }
 
-                        // 1. Main Antigravity pages: statusline + i18n
-                        if kind == "page" && !url.starts_with("devtools://") && !url.starts_with("data:") {
+                        // 1. Main Antigravity windows: statusline + i18n
+                        if is_main_window(kind, url, |p| *hub_ports.entry(p).or_insert_with(|| is_hub_port(p))) {
                             if !connected.lock().map(|mut c| c.insert(id.clone())).unwrap_or(false) {
                                 continue;
                             }
@@ -268,6 +330,7 @@ pub fn run(shared: SharedRef) {
                                 if let Ok(mut s) = shared.0.lock() {
                                     s.panes.remove(&id);
                                     s.pages.remove(&id);
+                                    s.page_hidden.remove(&id);
                                 }
                                 if let Ok(mut c) = connected.lock() {
                                     c.remove(&id);
@@ -323,7 +386,25 @@ pub fn run(shared: SharedRef) {
                     }
 
                     let n = connected.lock().map(|c| c.len()).unwrap_or(0);
-                    (true, format!("port {port}, {n} page(s) attached"))
+                    if n > 0 {
+                        no_window_since = None;
+                        no_window_logged = false;
+                        (true, format!("port {port}, {n} page(s) attached"))
+                    } else {
+                        let since = *no_window_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= NO_WINDOW_AFTER {
+                            if !no_window_logged {
+                                no_window_logged = true;
+                                eprintln!(
+                                    "[agy-statusline] debug port {port} is up but no Antigravity main window was recognized; pages: {}",
+                                    describe_pages(&targets)
+                                );
+                            }
+                            (true, format!("port {port}, no Antigravity main window recognized"))
+                        } else {
+                            (true, format!("port {port}, 0 page(s) attached"))
+                        }
+                    }
                 }
             },
         };
@@ -429,7 +510,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
             page.send(
                 "Runtime.evaluate",
                 json!({
-                    "expression": "(() => { const p = window.__agyBar ? window.__agyBar.panes() : null; if (p) p.seasonOk = !!(window.__agySeason && window.__agySeason.configured && window.__agySeason.configured()); return p; })()",
+                    "expression": "(() => { const p = window.__agyBar ? window.__agyBar.panes() : null; if (p) { p.seasonOk = !!(window.__agySeason && window.__agySeason.configured && window.__agySeason.configured()); p.hid = document.visibilityState === 'hidden'; } return p; })()",
                     "returnByValue": true
                 }),
             )?;
@@ -476,6 +557,11 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                 if poll_id.is_some() && v["id"].as_u64() == poll_id {
                     poll_id = None;
                     let r = &v["result"]["result"]["value"];
+                    if let Some(hid) = r["hid"].as_bool()
+                        && let Ok(mut s) = shared.0.lock()
+                    {
+                        s.page_hidden.insert(id.to_string(), hid);
+                    }
                     if r["seasonOk"] == false && season_applied.as_ref().is_some_and(SeasonTheme::is_active) {
                         season_applied = None;
                     }
@@ -711,6 +797,37 @@ mod tests {
         assert_eq!(panel_iframe_port("plugin://agy-statusline--statusline-54321/index.html"), Some(54321));
         assert_eq!(panel_iframe_port("plugin://swarm--core-19847/"), None);
         assert_eq!(panel_iframe_port("plugin://agy-zh-pack--core-19847/"), None);
+    }
+
+    #[test]
+    fn recognizes_main_windows_but_not_built_in_browser_pages() {
+        let hub = |p: u16| p == 51742;
+        // Antigravity ≤ 2.39 and SSH remote windows: https on the language_server's HTTPS port.
+        assert!(is_main_window("page", "https://127.0.0.1:51743/", hub));
+        assert!(is_main_window("page", "https://127.0.0.1:51743/c/2b5d?x=1", hub));
+        // 2.40.0: http, accepted only on the language_server's port.
+        assert!(is_main_window("page", "http://127.0.0.1:51742/", hub));
+        assert!(is_main_window("page", "http://127.0.0.1:51742", hub));
+        // Built-in browser: local dev servers and any other site.
+        assert!(!is_main_window("page", "http://127.0.0.1:5173/", hub));
+        assert!(!is_main_window("page", "http://localhost:51742/", hub));
+        assert!(!is_main_window("page", "https://example.com/", hub));
+        assert!(!is_main_window("page", "http://127.0.0.1:51742.evil.test/", hub));
+        assert!(!is_main_window("page", "devtools://devtools/bundled/inspector.html", hub));
+        assert!(!is_main_window("page", "about:blank", hub));
+        assert!(!is_main_window("iframe", "http://127.0.0.1:51742/", hub));
+        assert!(!is_main_window("webview", "https://127.0.0.1:51743/", hub));
+    }
+
+    #[test]
+    fn describes_pages_without_leaking_remote_urls() {
+        let t = vec![
+            json!({ "type": "page", "url": "http://127.0.0.1:5173/admin?token=x" }),
+            json!({ "type": "page", "url": "https://mail.example.com/inbox/42" }),
+            json!({ "type": "iframe", "url": "plugin://swarm--core-1/" }),
+        ];
+        assert_eq!(describe_pages(&t), "http://127.0.0.1:5173, https:");
+        assert_eq!(describe_pages(&[]), "none");
     }
 
     #[test]

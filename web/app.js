@@ -475,8 +475,21 @@
       const capParts = [];
       if (f.capUsd) capParts.push(`$${Number(f.capUsd).toLocaleString('en-US')}`);
       if (f.capTokens) capParts.push(`${fmtTok(f.capTokens)} tok`);
-      const capQual = f.capExact ? tr('按周期起点', 'exact cycle start') : tr('按整日估算', 'full-day est.');
-      const capStr = capParts.length ? `cap ≈ ${capParts.join(' / ')} (${capQual})` : tr('cap 样本收集中', 'collecting cap samples');
+      const mix = f.mix && typeof f.mix === 'object' ? f.mix : null;
+      const capQual = mix
+        ? tr('仅本账号时段', 'this account only') + (mix.rough ? tr('，很粗', ', rough') : '')
+        : f.capExact ? tr('按周期起点', 'exact cycle start') : tr('按整日估算', 'full-day est.');
+      const capWait = mix
+        ? tr('cap：等待中（换过账号）', 'cap: waiting (account switched)')
+        : tr('cap 样本收集中', 'collecting cap samples');
+      const capStr = capParts.length ? `cap ≈ ${capParts.join(' / ')} (${capQual})` : capWait;
+      const mixTip = !mix ? '' : '\n' + (mix.spans
+        ? tr(
+          `本周期换过账号：只算本账号在用的 ${mix.spans} 段时间（花费 ${fmtUsd(mix.usd)}，已用增加 ${(mix.used * 100).toFixed(1)}%）` +
+            (mix.cliOff ? '；agy CLI 登录其他账号期间的调用不计' : '') + (mix.waiting ? '；本账号新增满 5% 后再推算 cap' : ''),
+          `Accounts were switched this cycle: only the ${mix.spans} period(s) this account was in use count (${fmtUsd(mix.usd)}, +${(mix.used * 100).toFixed(1)}% used)` +
+            (mix.cliOff ? '; agy CLI calls made while signed in to another account are left out' : '') + (mix.waiting ? '; cap appears once this account has used 5% more' : ''))
+        : tr('本周期换过账号，本账号的花费还没开始统计', 'Accounts were switched this cycle; this account has no tracked spend yet'));
       const use24 = f.proj24h != null;
       const proj = use24 ? f.proj24h : f.projWeek;
       const fullAt = use24 ? f.fullAt24h : f.fullAtWeek;
@@ -501,18 +514,18 @@
         ? `<div class="past-cycles">${tr('历史周期：', 'Past cycles: ')}${f.pastCycles.map((c) => {
             const range = `${md(c.startMs)}~${md(c.endMs)}`;
             const cap = c.capUsd ? `cap≈$${Number(c.capUsd).toLocaleString('en-US')}` : fmtUsd(c.usd);
-            return `${range}${c.early ? '↺' : ''} ${cap} (${Math.round(c.used * 100)}%)`;
+            return `${range}${c.early ? '↺' : ''}${c.mix ? '⇄' : ''} ${cap} (${Math.round(c.used * 100)}%)`;
           }).join(' · ')}</div>`
         : '';
       const tip = tr(
         `本周期（${f.startMs ? mdHm(f.startMs) : '—'} 起）本机已计 ${fmtUsd(f.cycleUsd)} / ${fmtTok(f.cycleTokens)} tok；多设备共享时估值会有偏差`,
         `This cycle (since ${f.startMs ? mdHm(f.startMs) : '—'}): ${fmtUsd(f.cycleUsd)} / ${fmtTok(f.cycleTokens)} tok on this machine; shared accounts may vary`
-      );
+      ) + mixTip;
       if (compact) {
         return `<div class="forecast-sub" title="${esc(tip)}">
           <div class="forecast-sub-head">
             <span style="color:${estColor}">${esc(f.label)} · ${estStr}${earlyBadge}</span>
-            <span class="tonal-tag ${fullAt ? 'warn' : 'pri'}">${capParts.length ? 'cap ≈ ' + capParts.join(' / ') : tr('样本收集中', 'collecting')}</span>
+            <span class="tonal-tag ${fullAt ? 'warn' : 'pri'}">${capParts.length ? 'cap ≈ ' + capParts.join(' / ') : mix ? tr('等待中（换过账号）', 'waiting (switched)') : tr('样本收集中', 'collecting')}</span>
           </div>
           <div class="forecast-sub-meta">${tr(`已用 ${usedPct}% · 本周期已计 ${fmtUsd(f.cycleUsd)} · 重置 ${f.resetMs ? mdHm(f.resetMs) : '—'}`, `${usedPct}% used · ${fmtUsd(f.cycleUsd)} this cycle · resets ${f.resetMs ? mdHm(f.resetMs) : '—'}`)} · ${basis}</div>
         </div>`;
@@ -628,6 +641,10 @@
       : `<b>${fmtUsd(today)}</b>`;
 
     // Quota windows (dual track: used + elapsed) + AI Credits + Banked Resets + embedded weekly forecasts
+    const quotaAt = p.bar?.quotaAt;
+    const quotaReadTitle = quotaAt
+      ? ` title="${esc(tr(`读数时间 ${mdHm(quotaAt)}（用过模型后约 5 分钟读一次，空闲时 1 小时一次，窗口在后台时更少）`, `Read at ${mdHm(quotaAt)} (every ~5 min after model use, hourly when idle, less in the background)`))}"`
+      : '';
     const quotaRows = (v.quota || []).map((q) => {
       const label = q.window === '5h' ? tr('5 小时窗口', '5-hour window') : q.window === 'weekly' ? tr('每周窗口', 'Weekly window') : q.window;
       const pacePill = q.pace == null || Math.abs(q.pace) < 0.01
@@ -636,7 +653,7 @@
           ? `<span class="tonal-tag warn" style="padding:1px 6px;font-size:10px">↑${Math.round(q.pace * 100)}%</span>`
           : `<span class="tonal-tag ok" style="padding:1px 6px;font-size:10px">↓${Math.round(-q.pace * 100)}%</span>`;
       return `
-        <div class="q-block">
+        <div class="q-block"${quotaReadTitle}>
           <div class="q-head">
             <span class="q-head-name">${esc(label)}</span>
             <span class="q-head-val">

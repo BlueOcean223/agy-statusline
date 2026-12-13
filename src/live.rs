@@ -524,6 +524,9 @@ pub struct Shared {
     pub rev: u64,
     /// Pages currently connected over CDP (page id → url), for the settings panel.
     pub pages: HashMap<String, String>,
+    /// Whether each connected page's document is hidden (minimized or in the background); the
+    /// quota is read less often while every window is (see `tick::quota_due`).
+    pub page_hidden: HashMap<String, bool>,
     /// Swarm panel iframes currently connected over CDP for optional Chinese UI.
     pub swarm_frames: HashSet<String>,
     /// Bound HTTP port of this sidecar's UI panel (used to auto-reload stuck "plugin unavailable" iframes).
@@ -776,6 +779,7 @@ fn init_usage_store(app_data: PathBuf, plugin_data: PathBuf, shared: SharedRef) 
                 };
                 write_snapshot(file);
                 if changed {
+                    note_model_use();
                     wake(&shared);
                 }
             }
@@ -785,6 +789,18 @@ fn init_usage_store(app_data: PathBuf, plugin_data: PathBuf, shared: SharedRef) 
 }
 
 // ---------------------------------------------------------------- engine
+
+/// Bumped whenever a model may have been used (a hook, a conversation's step count moved, new
+/// `agy CLI` calls). The quota only changes with use, so it is read sooner after a bump.
+static USE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_model_use() {
+    USE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn model_use_gen() -> u64 {
+    USE_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub struct Engine {
     ls: LsClient,
@@ -801,8 +817,19 @@ pub struct Engine {
     sub_done: HashMap<String, i64>,
     sub_steps: HashMap<String, SubStepCache>,
     quota: Value,
-    quota_at: Option<Instant>,
+    /// When the quota in hand was read (0 = never).
     quota_at_ms: i64,
+    /// When it was last asked for, whatever came of it (see `tick::quota_due`).
+    quota_ask_ms: i64,
+    /// After a failed read: when to retry (0 = follow the normal schedule), and how many retries ran.
+    quota_retry_ms: i64,
+    quota_retries: u32,
+    /// The latest bucket reset time a read was made for (one read per reset).
+    quota_reset_asked: i64,
+    /// [`USE_GEN`] when the quota was last asked for: a different value means the model was used since.
+    quota_use_gen: u64,
+    /// Every connected window is hidden (minimized or in the background).
+    windows_hidden: bool,
     account: Option<AccountInfo>,
     user_status_at: Option<Instant>,
     summaries_at: Option<Instant>,
@@ -821,9 +848,8 @@ pub struct Engine {
     /// Workspace path → (when read, git status).
     git: HashMap<String, (Instant, Option<GitInfo>)>,
     last_error: Option<String>,
-    /// A hook fired since the last summaries/quota refresh (refreshed sooner, but rate-limited).
+    /// A hook fired since the last summaries refresh (refreshed sooner, but rate-limited).
     summaries_poke: bool,
-    quota_poke: bool,
     /// Conversation id → (annotation file mtime, title and last view), refreshed every 10s.
     annotations: HashMap<String, (i64, Annotation)>,
     /// Copy-on-write mtime index of `annotations`, shared with off-lock scans without cloning titles.
@@ -856,8 +882,13 @@ impl Engine {
             sub_done: HashMap::new(),
             sub_steps: HashMap::new(),
             quota: Value::Null,
-            quota_at: None,
             quota_at_ms: 0,
+            quota_ask_ms: 0,
+            quota_retry_ms: 0,
+            quota_retries: 0,
+            quota_reset_asked: 0,
+            quota_use_gen: 0,
+            windows_hidden: false,
             account: None,
             user_status_at: None,
             summaries_at: None,
@@ -872,7 +903,6 @@ impl Engine {
             git: HashMap::new(),
             last_error: None,
             summaries_poke: false,
-            quota_poke: false,
             annotations: HashMap::new(),
             annotation_mtimes: Arc::new(HashMap::new()),
             annotations_recent: Vec::new(),
@@ -892,9 +922,7 @@ impl Engine {
         self.hooks.insert(conv.to_string(), HookState { event: event.to_string(), at_ms: now_ms() });
         self.dirty.insert(conv.to_string());
         // Agent teams fire hooks many times a second; `plan_status` rate-limits these refreshes.
-        if event == "Stop" {
-            self.quota_poke = true;
-        }
+        note_model_use();
         self.summaries_poke = true;
     }
 
@@ -956,6 +984,9 @@ impl Engine {
             if let Some(prev) = self.summaries.get(id) {
                 if prev.step_count != next.step_count || prev.status != next.status {
                     self.dirty.insert(id.clone());
+                }
+                if prev.step_count != next.step_count {
+                    note_model_use();
                 }
                 if prev.active() && !next.active() {
                     self.sub_done.insert(id.clone(), now);
@@ -1132,8 +1163,8 @@ impl Engine {
     fn apply_quota(&mut self, j: Value) {
         self.quota = j.get("response").cloned().unwrap_or(j);
         self.quota_at_ms = now_ms();
-        self.quota_at = Some(Instant::now());
-        self.quota_poke = false;
+        self.quota_retry_ms = 0;
+        self.quota_retries = 0;
     }
 
     fn apply_user_status(&mut self, j: Option<&Value>) {
@@ -1540,7 +1571,7 @@ pub fn run(shared: SharedRef) {
     let mut last_usage_sync: Option<Instant> = None;
     loop {
         let tick_started = Instant::now();
-        let (panes, interest, events, online_prices) = {
+        let (panes, interest, events, online_prices, hidden) = {
             let (m, _) = &*shared;
             m.lock()
                 .map(|mut s| {
@@ -1548,7 +1579,9 @@ pub fn run(shared: SharedRef) {
                     s.panel.retain(|_, at| at.elapsed() < Duration::from_secs(15));
                     let mut interest = panes.clone();
                     interest.extend(s.panel.keys().cloned());
-                    (panes, interest, std::mem::take(&mut s.hook_events), s.online_prices.clone())
+                    // Without a debug port there is no way to tell: count as visible.
+                    let hidden = !s.page_hidden.is_empty() && s.page_hidden.values().all(|h| *h);
+                    (panes, interest, std::mem::take(&mut s.hook_events), s.online_prices.clone(), hidden)
                 })
                 .unwrap_or_default()
         };
@@ -1581,6 +1614,7 @@ pub fn run(shared: SharedRef) {
                 for (e, c) in &events {
                     eng.on_hook(e, c);
                 }
+                eng.windows_hidden = hidden;
                 eng.plan_status()
             })
         };

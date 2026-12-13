@@ -1,3 +1,4 @@
+mod accounts;
 mod call;
 mod cdp;
 mod cli_usage;
