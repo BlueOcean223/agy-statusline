@@ -198,6 +198,7 @@ fn sidecar_pids(ps: &str) -> Vec<u32> {
 struct DaemonInfo {
     pid: u32,
     http_port: u16,
+    https_port: Option<u16>,
     csrf: String,
 }
 
@@ -205,13 +206,15 @@ fn parse_daemon_file(json: &str) -> Option<DaemonInfo> {
     let v: Value = serde_json::from_str(json).ok()?;
     let pid = u32::try_from(v.get("pid")?.as_u64()?).ok()?;
     let http_port = u16::try_from(v.get("httpPort")?.as_u64()?).ok().filter(|p| *p != 0)?;
+    let https_port = v.get("httpsPort").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0);
     let csrf = v.get("csrfToken")?.as_str()?.trim();
-    (!csrf.is_empty()).then(|| DaemonInfo { pid, http_port, csrf: csrf.to_string() })
+    (!csrf.is_empty()).then(|| DaemonInfo { pid, http_port, https_port, csrf: csrf.to_string() })
 }
 
-/// The HTTP ports in the discovery files in `dir` (the main window's port since Antigravity 2.40).
-pub(crate) fn daemon_http_ports(dir: &Path) -> Vec<u16> {
-    daemon_files(dir).into_iter().map(|d| d.http_port).collect()
+/// `(httpPort, httpsPort)` of each discovery file in `dir`: the main window is served on the
+/// HTTPS port up to Antigravity 2.39 and on the HTTP port since 2.40.
+pub(crate) fn daemon_ports(dir: &Path) -> Vec<(u16, Option<u16>)> {
+    daemon_files(dir).into_iter().map(|d| (d.http_port, d.https_port)).collect()
 }
 
 /// Parsed discovery files in `dir`, newest first.
@@ -302,7 +305,10 @@ mod tests {
     #[test]
     fn parses_daemon_file() {
         let json = r#"{"pid":42095,"httpsPort":51741,"httpPort":51742,"lsVersion":"2.35.2","csrfToken":"tok"}"#;
-        assert_eq!(parse_daemon_file(json), Some(DaemonInfo { pid: 42095, http_port: 51742, csrf: "tok".into() }));
+        assert_eq!(
+            parse_daemon_file(json),
+            Some(DaemonInfo { pid: 42095, http_port: 51742, https_port: Some(51741), csrf: "tok".into() })
+        );
         assert_eq!(parse_daemon_file(r#"{"pid":1,"httpPort":51742,"csrfToken":""}"#), None);
         assert_eq!(parse_daemon_file(r#"{"pid":1,"httpPort":0,"csrfToken":"t"}"#), None);
         assert_eq!(parse_daemon_file(r#"{"pid":1,"httpPort":70000,"csrfToken":"t"}"#), None);
