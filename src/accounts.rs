@@ -120,7 +120,8 @@ pub struct SpanInput<'a> {
     pub start: i64,
     pub end: i64,
     pub reset: i64,
-    /// Readings have expired (kept 8 days) but the daily records saw another account.
+    /// Another account was seen in the daily records on days whose readings have expired (kept
+    /// 8 days): until this account's first remaining reading, whose spend it was is unknown.
     pub day_other: bool,
 }
 
@@ -129,10 +130,7 @@ pub fn account_spans(i: &SpanInput<'_>) -> Option<Mix> {
     let off = cli_off(i.logins, i.key, i.start, i.end);
     let mut seen: Vec<i64> = i.others.iter().copied().filter(|&t| t >= i.start && t <= i.end).collect();
     seen.sort_unstable();
-    if seen.is_empty() {
-        if i.day_other {
-            return Some(Mix { spans: Vec::new(), off });
-        }
+    if seen.is_empty() && !i.day_other {
         return (!off.is_empty())
             .then(|| Mix { spans: vec![Span { from: i.start, to: None, u0: 0.0, u1: None }], off });
     }
@@ -144,10 +142,17 @@ pub fn account_spans(i: &SpanInput<'_>) -> Option<Mix> {
         .collect();
     list.sort_by_key(|x| x.0);
     let mut spans = Vec::new();
-    // The cycle starts at 0% used.
-    let mut cur = Span { from: i.start, to: Some(i.start), u0: 0.0, u1: Some(0.0) };
     // `j`: how many sightings of other accounts precede the previous reading.
     let (mut j, mut n) = (0, 0);
+    // The cycle starts at 0% used; with an unknown stretch at the start, at the first reading.
+    let mut cur = if i.day_other {
+        let Some(&(t, used)) = list.first() else { return Some(Mix { spans: Vec::new(), off }) };
+        n = seen.partition_point(|&s| s < t);
+        j = n;
+        Span { from: t, to: Some(t), u0: used, u1: Some(used) }
+    } else {
+        Span { from: i.start, to: Some(i.start), u0: 0.0, u1: Some(0.0) }
+    };
     for (t, used) in list {
         while n < seen.len() && seen[n] < t {
             n += 1;
@@ -202,64 +207,73 @@ static LOGINS: LazyLock<Mutex<LoginCache>> = LazyLock::new(Mutex::default);
 
 /// CLI sign-ins from `<cli dir>/log/cli-*.log`, read incrementally and at most every 30s.
 pub fn cli_logins(cli_dir: &Path, now_ms: i64) -> Vec<Login> {
-    let Ok(mut c) = LOGINS.lock() else { return Vec::new() };
-    if c.at_ms > 0 && now_ms - c.at_ms < LOG_EVERY_MS {
-        return c.list.clone();
-    }
-    c.at_ms = now_ms;
-    let Ok(rd) = std::fs::read_dir(cli_dir.join("log")) else {
-        c.files.clear();
-        c.list.clear();
-        return Vec::new();
-    };
-    let mut names = Vec::new();
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with("cli-") && name.ends_with(".log") {
-            names.push((name, e.path()));
-        }
-    }
-    c.files.retain(|n, _| names.iter().any(|(m, _)| m == n));
-    for (name, path) in names {
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_millis() as i64);
-        if now_ms - mtime > LOG_KEEP_MS {
-            continue;
-        }
-        let f = c.files.entry(name).or_default();
-        let size = meta.len();
-        if size == f.size {
-            continue;
-        }
-        if size < f.size {
-            *f = LogFile::default();
-        }
-        let from = f.size.saturating_sub(LOG_OVERLAP);
-        let Some(text) = read_from(&path, from, (size - from).min(LOG_READ_MAX)) else { continue };
-        for x in parse_logins(&text, mtime) {
-            if !f.logins.contains(&x) {
-                f.logins.push(x);
-            }
-        }
-        f.size = from + text.len() as u64;
-    }
-    let mut list: Vec<Login> = c.files.values().flat_map(|f| f.logins.iter().cloned()).collect();
-    list.sort();
-    c.list = list.clone();
-    list
+    LOGINS.lock().map(|mut c| c.refresh(cli_dir, now_ms)).unwrap_or_default()
 }
 
-fn read_from(path: &Path, from: u64, len: u64) -> Option<String> {
+impl LoginCache {
+    fn refresh(&mut self, cli_dir: &Path, now_ms: i64) -> Vec<Login> {
+        let c = self;
+        if c.at_ms > 0 && now_ms - c.at_ms < LOG_EVERY_MS {
+            return c.list.clone();
+        }
+        c.at_ms = now_ms;
+        let Ok(rd) = std::fs::read_dir(cli_dir.join("log")) else {
+            c.files.clear();
+            c.list.clear();
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("cli-") && name.ends_with(".log") {
+                names.push((name, e.path()));
+            }
+        }
+        c.files.retain(|n, _| names.iter().any(|(m, _)| m == n));
+        for (name, path) in names {
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as i64);
+            if now_ms - mtime > LOG_KEEP_MS {
+                continue;
+            }
+            let f = c.files.entry(name).or_default();
+            let size = meta.len();
+            if size == f.size {
+                continue;
+            }
+            if size < f.size {
+                *f = LogFile::default();
+            }
+            let from = f.size.saturating_sub(LOG_OVERLAP);
+            let Some(buf) = read_from(&path, from, (size - from).min(LOG_READ_MAX)) else { continue };
+            // Only complete lines: a line still being written could end mid-email. The rest is read
+            // again next time.
+            let Some(end) = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else { continue };
+            for x in parse_logins(&String::from_utf8_lossy(&buf[..end]), mtime) {
+                if !f.logins.contains(&x) {
+                    f.logins.push(x);
+                }
+            }
+            f.size = from + end as u64;
+        }
+        let mut list: Vec<Login> = c.files.values().flat_map(|f| f.logins.iter().cloned()).collect();
+        list.sort();
+        c.list = list.clone();
+        list
+    }
+}
+
+fn read_from(path: &Path, from: u64, len: u64) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     f.seek(SeekFrom::Start(from)).ok()?;
     let mut buf = Vec::with_capacity(len as usize);
     f.take(len).read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    Some(buf)
 }
 
 #[cfg(test)]
@@ -292,6 +306,24 @@ mod tests {
         assert_eq!(l[0].0, Local.with_ymd_and_hms(2026, 12, 12, 11, 45, 38).unwrap().timestamp_millis());
         assert_eq!(l[1].0, Local.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap().timestamp_millis());
         assert!(parse_logins("no sign-ins here", mtime).is_empty());
+    }
+
+    #[test]
+    fn cli_logins_reads_only_complete_lines() {
+        let dir = std::env::temp_dir().join(format!("agy-cli-logins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("log")).unwrap();
+        let file = dir.join("log").join("cli-1.log");
+        let line = "I1212 11:45:38.341238 12 auth.go:88] applyAuthResult: email=me@example.com, tier=pro\n";
+        // Caught mid-write: the address is cut off and must not become a sign-in.
+        std::fs::write(&file, &line[..line.find("@exa").unwrap() + 4]).unwrap();
+        let now = Local::now().timestamp_millis();
+        let mut c = LoginCache::default();
+        assert!(c.refresh(&dir, now).is_empty());
+        std::fs::write(&file, line).unwrap();
+        let l = c.refresh(&dir, now + LOG_EVERY_MS);
+        assert_eq!(l.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), vec![acct_key("me@example.com").as_str()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -346,6 +378,13 @@ mod tests {
         // The other account was seen last: the period after the last reading is not ours.
         let m = account_spans(&input(&mine, &[T + 5 * H, T + 13 * H], &[])).unwrap();
         assert_eq!(m.spans[1], Span { from: T + 10 * H, to: Some(T + 12 * H), u0: 0.40, u1: Some(0.47) });
+        // Another account was seen on days whose readings expired: the stretch before this
+        // account's first remaining reading is not counted as its own.
+        let i = SpanInput { day_other: true, ..input(&mine, &[T + 5 * H], &[]) };
+        let m = account_spans(&i).unwrap();
+        assert_eq!(m.spans[0], Span { from: T + H, to: Some(T + 2 * H), u0: 0.02, u1: Some(0.05) });
+        let i = SpanInput { day_other: true, ..input(&mine, &[], &[]) };
+        assert_eq!(account_spans(&i).unwrap().spans, vec![Span { from: T + H, to: None, u0: 0.02, u1: None }]);
         // Readings of an earlier period of the bucket are ignored.
         let stale = [(T + 20 * H, 0.9, r - 100 * H)];
         let m = account_spans(&input(&stale, &[T + 5 * H], &[])).unwrap();

@@ -952,6 +952,18 @@ html[data-agy-hide-toolbar="1"] [data-testid="titlebar-extension-shortcut"][data
   const STRIP_MAX_H = 40;
   const LIFT_MAX = 48;
   const POPUP = '[role="menu"],[role="listbox"],[role="dialog"],[role="tooltip"],[data-radix-popper-content-wrapper]';
+  // Only a positioned strip that is actually drawn counts: editor lines scrolled up out of view
+  // (normal flow, clipped by a scrolling ancestor) and invisible elements do not.
+  const floatsOut = (e, box) => {
+    const cs = getComputedStyle(e);
+    if (cs.position !== 'absolute' && cs.position !== 'fixed') return false;
+    if (cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+    for (let a = e.parentElement; a && a !== box; a = a.parentElement) {
+      const o = getComputedStyle(a);
+      if (o.overflowY !== 'visible' || o.overflowX !== 'visible') return false;
+    }
+    return true;
+  };
   const fitAboveNative = (bar, box) => {
     const now = Date.now();
     if (bar._fitAt && now - bar._fitAt < 1000) return;
@@ -964,7 +976,7 @@ html[data-agy-hide-toolbar="1"] [data-testid="titlebar-extension-shortcut"][data
         if (++n > 800) break;
         const r = e.getBoundingClientRect();
         if (r.width < 1 || r.height < 1 || r.height > STRIP_MAX_H || r.top >= top - 1) continue;
-        if (e.closest(POPUP)) continue;
+        if (e.closest(POPUP) || !floatsOut(e, box)) continue;
         lift = Math.max(lift, top - r.top);
       }
     }

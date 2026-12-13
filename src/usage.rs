@@ -1212,8 +1212,12 @@ fn cycle_mix(
         .filter(|(k, _)| k.as_str() != acct_key)
         .flat_map(|(_, l)| l.iter().map(|p| p.at_ms))
         .collect();
+    // Daily records only matter for days whose readings have expired: later days have readings
+    // that show exactly when the other account was in use.
+    let kept_from = samples.by_acct.values().flatten().map(|p| p.at_ms).min().unwrap_or(i64::MAX);
     let day_other = h.days.iter().any(|(dk, d)| {
-        LocalDay::parse(dk).is_some_and(|day| day.start_ms() >= start_ms && day.end_ms() <= end_ms)
+        LocalDay::parse(dk)
+            .is_some_and(|day| day.start_ms() >= start_ms && day.end_ms() <= end_ms && day.start_ms() < kept_from)
             && d.qa.keys().any(|k| k != acct_key)
     });
     account_spans(&SpanInput {
@@ -1584,7 +1588,10 @@ fn weekly_forecasts(
                     let ok = exact && used >= MIX_MIN_USED && usd > 0.0;
                     p_cap_usd = ok.then(|| (usd / used).round());
                     p_cap_tok = (ok && tok > 0).then(|| (tok as f64 / used) as u64);
+                    (usd, tok)
                 });
+                // A mixed cycle shows only this account's spend, never the other account's too.
+                let (p_usd, p_tok) = mixed.unwrap_or((p_usd, p_tok));
                 json!({
                     "startMs": c.start_ms,
                     "endMs": c.end_ms,

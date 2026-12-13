@@ -25,6 +25,8 @@ const QUOTA_HIDDEN_BUSY_MS: i64 = 15 * 60_000;
 const QUOTA_IDLE_MS: i64 = 60 * 60_000;
 const QUOTA_MIN_GAP_MS: i64 = 60_000;
 const QUOTA_RETRY_MS: i64 = 20_000;
+/// A read right after a reset time can still return the ended period; read again this much later.
+const QUOTA_STALE_RETRY_MS: i64 = 2 * 60_000;
 const QUOTA_RETRIES: u32 = 3;
 
 /// What `quota_due` looks at; times in epoch ms, `0` = never.
@@ -397,6 +399,10 @@ impl Engine {
     /// Decides whether this tick reads the quota (see [`quota_due`]) and, if so, records the ask.
     fn plan_quota(&mut self, now: i64) -> bool {
         let resets: Vec<i64> = self.quota_bucket_samples().iter().map(|b| b.reset_ms).filter(|r| *r > 0).collect();
+        // If the wall clock moved back, intervals count from now instead of stalling until the
+        // clock passes the old times again.
+        self.quota_ask_ms = self.quota_ask_ms.min(now);
+        self.quota_at_ms = self.quota_at_ms.min(now);
         let clock = QuotaClock {
             now,
             ask: self.quota_ask_ms,
@@ -417,6 +423,16 @@ impl Engine {
         self.quota_retry_ms = 0;
         self.quota_use_gen = model_use_gen();
         true
+    }
+
+    /// After a successful read: if a bucket still shows a reset time already past (the server had
+    /// not rolled the period over yet), read again shortly, at most [`QUOTA_RETRIES`] times.
+    fn quota_read(&mut self, now: i64) {
+        let stale = self.quota_bucket_samples().iter().any(|b| b.reset_ms > 0 && b.reset_ms <= now);
+        if stale && self.quota_retries < QUOTA_RETRIES {
+            self.quota_retries += 1;
+            self.quota_retry_ms = now + QUOTA_STALE_RETRY_MS;
+        }
     }
 
     fn quota_failed(&mut self, now: i64) {
@@ -440,7 +456,15 @@ impl Engine {
             None => {}
         }
         match f.quota {
-            Some(Ok(j)) => self.apply_quota(j),
+            Some(Ok(j)) => {
+                let retries = self.quota_retries;
+                self.apply_quota(j);
+                self.quota_retries = retries;
+                self.quota_read(now_ms());
+                if self.quota_retry_ms == 0 {
+                    self.quota_retries = 0;
+                }
+            }
             Some(Err(e)) => {
                 self.quota_failed(now_ms());
                 self.tick_errors.push(e);
@@ -909,6 +933,63 @@ mod tests {
 
     use super::*;
     use crate::live::test_support::*;
+
+    fn quota_json(used: f64, reset: &str) -> Value {
+        json!({ "groups": [{ "displayName": "Gemini", "buckets": [
+            { "window": "weekly", "remainingFraction": 1.0 - used, "resetTime": reset }
+        ] }] })
+    }
+
+    fn user_status(email: &str) -> Value {
+        json!({ "userStatus": { "email": email, "userTier": { "name": "Pro" } } })
+    }
+
+    #[test]
+    fn an_account_switch_drops_the_previous_accounts_quota_and_reads_again() {
+        let mut e = engine();
+        e.apply_user_status(Some(&user_status("a@example.com")));
+        e.apply_quota(quota_json(0.5, "2099-01-01T00:00:00Z"));
+        e.quota_ask_ms = now_ms();
+        // Same account again: nothing changes.
+        e.apply_user_status(Some(&user_status("A@example.com")));
+        assert!(e.quota_at_ms > 0);
+        assert!(!e.plan_quota(now_ms()));
+        e.apply_user_status(Some(&user_status("b@example.com")));
+        assert_eq!(e.quota, Value::Null);
+        assert_eq!(e.quota_at_ms, 0);
+        assert!(e.quota_bucket_samples().is_empty(), "nothing of a@ can be filed under b@");
+        assert!(e.plan_quota(now_ms()), "read b@'s quota at once");
+    }
+
+    #[test]
+    fn a_reading_still_showing_a_past_reset_is_read_again_shortly() {
+        let mut e = engine();
+        let now = now_ms();
+        e.apply_quota(quota_json(0.93, "2001-01-01T00:00:00Z"));
+        e.quota_read(now);
+        assert_eq!(e.quota_retry_ms, now + QUOTA_STALE_RETRY_MS);
+        for _ in 0..QUOTA_RETRIES {
+            e.quota_read(now);
+        }
+        assert!(e.quota_retries <= QUOTA_RETRIES, "bounded");
+        let mut fresh = engine();
+        fresh.apply_quota(quota_json(0.0, "2099-01-01T00:00:00Z"));
+        fresh.quota_read(now);
+        assert_eq!(fresh.quota_retry_ms, 0);
+    }
+
+    #[test]
+    fn quota_reads_resume_after_the_clock_moves_back() {
+        let mut e = engine();
+        let now = now_ms();
+        e.apply_quota(quota_json(0.1, "2099-01-01T00:00:00Z"));
+        // Read two hours "in the future", then the clock was set back.
+        e.quota_at_ms = now + 2 * 3_600_000;
+        e.quota_ask_ms = now + 2 * 3_600_000;
+        e.quota_use_gen = model_use_gen().wrapping_sub(1);
+        assert!(!e.plan_quota(now));
+        assert!(e.plan_quota(now + QUOTA_BUSY_MS), "five minutes later, not two hours");
+    }
 
     /// Merges fetched conversations, keeping every conversation so eviction stays out of the way.
     fn apply(e: &mut Engine, convs: Vec<(ConvReq, Result<ConvData, String>)>) {

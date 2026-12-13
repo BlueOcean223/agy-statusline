@@ -138,14 +138,16 @@ fn is_main_window(kind: &str, url: &str, mut is_hub_port: impl FnMut(u16) -> boo
 }
 
 /// Whether `port` is the language_server's HTTP port: the one the sidecar was started with
-/// (`ANTIGRAVITY_LS_ADDRESS`), or one with a `<app data>/daemon/hub_<port>.json` discovery file
-/// (only its existence is checked: the file holds a token). The port changes when it restarts.
+/// (`ANTIGRAVITY_LS_ADDRESS`), or the `httpPort` of a `<app data>/daemon/hub_*.json` discovery
+/// file (also matched by file name). The port changes when the language_server restarts.
 fn is_hub_port(port: u16) -> bool {
     let env_port = std::env::var("ANTIGRAVITY_LS_ADDRESS")
         .ok()
         .and_then(|a| a.rsplit_once(':').and_then(|(_, p)| p.trim().parse::<u16>().ok()));
+    let daemon = crate::config::find_app_data_dir().join("daemon");
     env_port == Some(port)
-        || crate::config::find_app_data_dir().join("daemon").join(format!("hub_{port}.json")).is_file()
+        || daemon.join(format!("hub_{port}.json")).is_file()
+        || crate::ls::daemon_http_ports(&daemon).contains(&port)
 }
 
 /// What the debug port's other pages are, for the one-time "no main window" log line: the origin
@@ -296,7 +298,7 @@ pub fn run(shared: SharedRef) {
     let frame_fail_at: Arc<Mutex<HashMap<String, Instant>>> = Arc::default();
     let mut panel_checks: HashMap<String, PanelCheck> = HashMap::new();
     // Since when the port answered without any main window attached (`None` while one is).
-    let mut no_window_since: Option<Instant> = Some(Instant::now());
+    let mut no_window_since: Option<Instant> = None;
     let mut no_window_logged = false;
 
     loop {
@@ -408,6 +410,11 @@ pub fn run(shared: SharedRef) {
                 }
             },
         };
+        if !port_ok {
+            // Count the 60s from when the port answers, not from when the sidecar started.
+            no_window_since = None;
+            no_window_logged = false;
+        }
         if let Ok(mut s) = shared.0.lock() {
             s.cdp_status = status;
             if s.cdp_port_ok != Some(port_ok) {

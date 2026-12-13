@@ -209,6 +209,11 @@ fn parse_daemon_file(json: &str) -> Option<DaemonInfo> {
     (!csrf.is_empty()).then(|| DaemonInfo { pid, http_port, csrf: csrf.to_string() })
 }
 
+/// The HTTP ports in the discovery files in `dir` (the main window's port since Antigravity 2.40).
+pub(crate) fn daemon_http_ports(dir: &Path) -> Vec<u16> {
+    daemon_files(dir).into_iter().map(|d| d.http_port).collect()
+}
+
 /// Parsed discovery files in `dir`, newest first.
 fn daemon_files(dir: &Path) -> Vec<DaemonInfo> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };

@@ -1169,6 +1169,15 @@ impl Engine {
 
     fn apply_user_status(&mut self, j: Option<&Value>) {
         if let Some(acct) = j.and_then(account_from_user_status) {
+            // Another account signed in: the quota in hand is the previous account's. Drop it so it
+            // is never filed under the new one, and read the new account's at once.
+            if self.account.as_ref().is_some_and(|a| a.key != acct.key) {
+                self.quota = Value::Null;
+                self.quota_at_ms = 0;
+                self.quota_ask_ms = 0;
+                self.quota_retry_ms = 0;
+                self.quota_retries = 0;
+            }
             self.account = Some(acct);
         }
         self.user_status_at = Some(Instant::now());
