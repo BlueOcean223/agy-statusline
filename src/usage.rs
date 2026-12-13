@@ -7,6 +7,7 @@
 //! - `quota-samples.json`: up to 8 days of periodic weekly quota snapshots for forecasting & replay.
 //! - `cli-index.json`: day index of `~/.gemini/antigravity-cli/conversations/*.db` files.
 
+use crate::accounts::{MIX_MIN_USED, MIX_ROUGH_USED, Mix, SpanInput, account_spans, mix_used};
 use crate::call::{CLI, Call, DESKTOP, DedupSet, ModelAgg, ModelId, Tokens};
 use crate::cli_usage::{CliBackfillMeta, CliSnapshot, read_cli_titles};
 use crate::config::{ReadFile, read_json_keep, write_atomic};
@@ -1135,6 +1136,102 @@ fn cycle_spend(
     (usd, tokens, all_boundaries_exact && (any_exact_boundary || usd > 0.0))
 }
 
+/// After an account switch: the spend of quota group `bucket_id` in the periods `mix` gives to the
+/// current account (open periods end at `end_ms`), leaving out CLI calls made while the CLI was
+/// signed in to another account. Needs every call's time, so it is not exact when a day in a
+/// period survives only as a daily aggregate.
+#[allow(clippy::too_many_arguments)]
+fn mix_spend(
+    h: &UsageHistory,
+    app_data: &Path,
+    cli_dir: &Path,
+    plugin_data: &Path,
+    cli: &mut CliSnapshot,
+    day_cache: &mut DayCallCache,
+    live_calls: &[Call],
+    bucket_id: &str,
+    mix: &Mix,
+    end_ms: i64,
+    pricer: &Pricer,
+) -> (f64, u64, bool) {
+    let kind = QuotaKind::of_bucket_id(bucket_id);
+    let (mut usd, mut tokens, mut exact) = (0.0, 0u64, true);
+    for span in &mix.spans {
+        let (from, to) = (span.from, span.to.unwrap_or(end_ms));
+        if to <= from {
+            continue;
+        }
+        let (mut day, last) = (LocalDay::of(from), LocalDay::of(to - 1));
+        loop {
+            let calls = day_cache.get_or_load(app_data, cli_dir, plugin_data, cli, &day, live_calls);
+            if calls.is_empty() {
+                if h.days.get(&day.key()).is_some_and(|d| group_aggregates(d, bucket_id).any(|(_, a)| a.calls > 0)) {
+                    exact = false;
+                }
+            } else {
+                for c in calls.iter().filter(|c| {
+                    c.at_ms >= from
+                        && c.at_ms < to
+                        && kind.counts(&c.model)
+                        && !(c.source == CLI && mix.cli_off_at(c.at_ms))
+                }) {
+                    usd += pricer.call_cost(c).total();
+                    tokens += c.tokens.total();
+                }
+            }
+            if day == last {
+                break;
+            }
+            day = day.next();
+        }
+    }
+    (usd, tokens, exact)
+}
+
+/// The periods of a weekly cycle (`[start_ms, end_ms]`, resetting at `reset_ms`) that belong to
+/// `acct_key`, or `None` if no other account was seen in it (see [`account_spans`]).
+fn cycle_mix(
+    h: &UsageHistory,
+    samples: &QuotaSamples,
+    acct_key: &str,
+    bucket_id: &str,
+    (start_ms, end_ms, reset_ms): (i64, i64, i64),
+    logins: &[crate::accounts::Login],
+) -> Option<Mix> {
+    let mine: Vec<(i64, f64, i64)> = samples
+        .by_acct
+        .get(acct_key)
+        .into_iter()
+        .flatten()
+        .filter(|p| p.bucket_id == bucket_id)
+        .map(|p| (p.at_ms, p.used, p.reset_ms))
+        .collect();
+    let others: Vec<i64> = samples
+        .by_acct
+        .iter()
+        .filter(|(k, _)| k.as_str() != acct_key)
+        .flat_map(|(_, l)| l.iter().map(|p| p.at_ms))
+        .collect();
+    // Daily records only matter for days whose readings have expired: later days have readings
+    // that show exactly when the other account was in use.
+    let kept_from = samples.by_acct.values().flatten().map(|p| p.at_ms).min().unwrap_or(i64::MAX);
+    let day_other = h.days.iter().any(|(dk, d)| {
+        LocalDay::parse(dk)
+            .is_some_and(|day| day.start_ms() >= start_ms && day.end_ms() <= end_ms && day.start_ms() < kept_from)
+            && d.qa.keys().any(|k| k != acct_key)
+    });
+    account_spans(&SpanInput {
+        mine: &mine,
+        others: &others,
+        logins,
+        key: acct_key,
+        start: start_ms,
+        end: end_ms,
+        reset: reset_ms,
+        day_other,
+    })
+}
+
 /// A day's desktop and CLI aggregates for models in quota group `bucket_id`.
 fn group_aggregates<'a>(drec: &'a DayRecord, bucket_id: &'a str) -> impl Iterator<Item = (&'a String, &'a ModelAgg)> {
     drec.raw
@@ -1375,6 +1472,7 @@ fn weekly_forecasts(
     now_ms: i64,
 ) -> Vec<Value> {
     let Some(list) = samples.by_acct.get(acct_key) else { return Vec::new() };
+    let logins = crate::accounts::cli_logins(cli_dir, now_ms);
     let mut latest: BTreeMap<&str, &QuotaSamplePoint> = BTreeMap::new();
     for p in list {
         latest.insert(p.bucket_id.as_str(), p);
@@ -1424,8 +1522,29 @@ fn weekly_forecasts(
 
         let (cycle_usd, cycle_tokens, cap_exact) =
             cycle_spend(h, app_data, cli_dir, plugin_data, cli, day_cache, live_calls, bid, start_ms, now_ms, pricer);
-        let cap_usd = (last.used >= 0.005 && cycle_usd > 0.0).then(|| (cycle_usd / last.used).round());
-        let cap_tokens = (last.used >= 0.005 && cycle_tokens > 0).then(|| (cycle_tokens as f64 / last.used) as u64);
+        let mut cap_usd = (last.used >= 0.005 && cycle_usd > 0.0).then(|| (cycle_usd / last.used).round());
+        let mut cap_tokens = (last.used >= 0.005 && cycle_tokens > 0).then(|| (cycle_tokens as f64 / last.used) as u64);
+        let mut cap_exact = cap_exact;
+        // Another account was used in this cycle: only this account's periods count.
+        let mut mix_view = Value::Null;
+        if let Some(mix) = cycle_mix(h, samples, acct_key, bid, (start_ms, now_ms, last.reset_ms), &logins) {
+            let (usd, tok, exact) =
+                mix_spend(h, app_data, cli_dir, plugin_data, cli, day_cache, live_calls, bid, &mix, now_ms, pricer);
+            let used = mix_used(&mix, last.used);
+            let ok = exact && used >= MIX_MIN_USED && usd > 0.0;
+            cap_usd = ok.then(|| (usd / used).round());
+            cap_tokens = (ok && tok > 0).then(|| (tok as f64 / used) as u64);
+            cap_exact = exact;
+            mix_view = json!({
+                "spans": mix.spans.len(),
+                "used": r4(used),
+                "usd": r6(usd),
+                "tokens": tok,
+                "cliOff": !mix.off.is_empty(),
+                "rough": ok && used < MIX_ROUGH_USED,
+                "waiting": !ok,
+            });
+        }
 
         // Compute recent past ended cycles (up to 4) for this bucket.
         let mut ended: Vec<&CycleRecord> =
@@ -1448,8 +1567,31 @@ fn weekly_forecasts(
                     c.end_ms,
                     pricer,
                 );
-                let p_cap_usd = (c.used >= 0.005 && p_usd > 0.0).then(|| (p_usd / c.used).round());
-                let p_cap_tok = (c.used >= 0.005 && p_tok > 0).then(|| (p_tok as f64 / c.used) as u64);
+                let mut p_cap_usd = (c.used >= 0.005 && p_usd > 0.0).then(|| (p_usd / c.used).round());
+                let mut p_cap_tok = (c.used >= 0.005 && p_tok > 0).then(|| (p_tok as f64 / c.used) as u64);
+                let range = (c.start_ms, c.end_ms, c.start_ms + crate::quota::WEEK_MS);
+                let mixed = cycle_mix(h, samples, acct_key, bid, range, &logins).map(|mix| {
+                    let (usd, tok, exact) = mix_spend(
+                        h,
+                        app_data,
+                        cli_dir,
+                        plugin_data,
+                        cli,
+                        day_cache,
+                        live_calls,
+                        bid,
+                        &mix,
+                        c.end_ms,
+                        pricer,
+                    );
+                    let used = mix_used(&mix, c.used);
+                    let ok = exact && used >= MIX_MIN_USED && usd > 0.0;
+                    p_cap_usd = ok.then(|| (usd / used).round());
+                    p_cap_tok = (ok && tok > 0).then(|| (tok as f64 / used) as u64);
+                    (usd, tok)
+                });
+                // A mixed cycle shows only this account's spend, never the other account's too.
+                let (p_usd, p_tok) = mixed.unwrap_or((p_usd, p_tok));
                 json!({
                     "startMs": c.start_ms,
                     "endMs": c.end_ms,
@@ -1459,6 +1601,7 @@ fn weekly_forecasts(
                     "tokens": p_tok,
                     "capUsd": p_cap_usd,
                     "capTokens": p_cap_tok,
+                    "mix": mixed.is_some(),
                 })
             })
             .collect();
@@ -1488,6 +1631,7 @@ fn weekly_forecasts(
             "capUsd": cap_usd,
             "capTokens": cap_tokens,
             "capExact": cap_exact,
+            "mix": mix_view,
             "earlyReset": early_reset,
             "pastCycles": past_cycles,
         }));
@@ -2153,6 +2297,64 @@ mod tests {
         assert_eq!(s.by_acct["cur"].iter().map(|p| p.at_ms).collect::<Vec<_>>(), vec![100]);
         assert_eq!(s.by_acct["other"].iter().map(|p| p.at_ms).collect::<Vec<_>>(), vec![200]);
         assert!(!s.by_acct.contains_key("gone"), "accounts with only expired samples are dropped");
+    }
+
+    #[test]
+    fn mix_spend_counts_only_this_accounts_periods_and_cli_sign_ins() {
+        let root = std::env::temp_dir().join(format!("agy-mix-spend-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let day = LocalDay::parse("2026-12-10").unwrap();
+        let h0 = day.start_ms();
+        const H: i64 = 3_600_000;
+        let call = |at_ms: i64, source: &'static str, id: &str| Call {
+            conv_id: "00000000-0000-4000-8000-0000000000cc".into(),
+            source,
+            at_ms,
+            steps: vec![1],
+            model: ModelId::new("gemini-4-neon", "Gemini 4 Neon"),
+            tokens: Tokens { input: 1_000_000, cache_read: 0, cache_write: 0, output: 0 },
+            response_id: Some(id.into()),
+            ..Default::default()
+        };
+        // Desktop calls at 1h (ours), 5h (other account's gap), 9h (ours); CLI calls at 10h
+        // (signed in elsewhere) and 12h (back on this account).
+        let live = vec![
+            call(h0 + H, "desktop", "a"),
+            call(h0 + 5 * H, "desktop", "b"),
+            call(h0 + 9 * H, "desktop", "c"),
+            call(h0 + 10 * H, CLI, "d"),
+            call(h0 + 12 * H, CLI, "e"),
+        ];
+        let mix = Mix {
+            spans: vec![
+                crate::accounts::Span { from: h0, to: Some(h0 + 2 * H), u0: 0.0, u1: Some(0.01) },
+                crate::accounts::Span { from: h0 + 8 * H, to: None, u0: 0.02, u1: None },
+            ],
+            off: vec![(h0 + 10 * H, Some(h0 + 11 * H))],
+        };
+        let h = UsageHistory { v: 2, writable: true, ..Default::default() };
+        let pricer = Pricer::from_rules(crate::config::default_model_rules(), h0);
+        let one = pricer.call_cost(&live[0]).total();
+        let (mut cli, mut cache) = (CliSnapshot::default(), DayCallCache::default());
+        let (usd, tok, exact) = mix_spend(
+            &h,
+            &root,
+            &root,
+            &root,
+            &mut cli,
+            &mut cache,
+            &live,
+            "gemini-weekly",
+            &mix,
+            h0 + 13 * H,
+            &pricer,
+        );
+        assert!(exact);
+        assert_eq!(tok, 3_000_000, "calls a, c and e");
+        assert!((usd - 3.0 * one).abs() < 1e-9);
+        assert!((mix_used(&mix, 0.05) - 0.04).abs() < 1e-9);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

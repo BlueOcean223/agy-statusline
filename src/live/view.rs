@@ -126,6 +126,7 @@ impl<'a> ViewReq<'a> {
             costly_threshold: self.cfg.costly_call_usd,
             price_source: self.pricer.source().to_string(),
             quota_groups,
+            quota_at: self.eng.quota_at_ms,
             banked_resets,
             views: panes.iter().map(|id| (id.clone(), self.view(id))).collect(),
             opts: BarOpts {
@@ -339,6 +340,9 @@ pub struct BarPayload {
     pub costly_threshold: f64,
     pub price_source: String,
     pub quota_groups: Vec<QuotaGroup>,
+    /// When the quota was read (epoch ms); it is read on demand, so it can be minutes old.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub quota_at: i64,
     /// Available banked quota resets from `RetrieveUserQuotaSummary.bankedResets` (Antigravity 2.38+).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub banked_resets: Vec<BankedResetView>,
@@ -552,4 +556,8 @@ fn quota_views(group: &Value, now: i64) -> Vec<QuotaView> {
     // 5h first, then weekly.
     out.sort_by_key(|q| if q.window == "5h" { 0 } else { 1 });
     out
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
 }

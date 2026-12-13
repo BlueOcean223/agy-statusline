@@ -9,6 +9,9 @@
 //!
 //! Antigravity 2.33+ only opens the debugging port when launched with `--remote-debugging-port`;
 //! the port is then written to `<userData>/DevToolsActivePort`.
+//!
+//! Only Antigravity's own windows are injected (see [`classify`]): pages opened in the
+//! built-in browser, including local dev servers on `http://127.0.0.1:<port>/`, are left alone.
 
 use crate::config::SeasonTheme;
 use crate::http;
@@ -110,6 +113,145 @@ fn devtools_port() -> Option<u16> {
     let text = std::fs::read_to_string(devtools_port_file()?).ok()?;
     text.lines().next()?.trim().parse().ok()
 }
+
+/// The language_server's ports: the windows of Antigravity are served on them.
+#[derive(Default)]
+struct HubPorts {
+    /// From `ANTIGRAVITY_LS_ADDRESS` (the sidecar's own language_server).
+    env: Option<u16>,
+    /// `httpPort` of each `<app data>/daemon/hub_*.json`, and the port in each file name.
+    http: Vec<u16>,
+    /// `httpsPort` of each discovery file (2.35+).
+    https: Vec<u16>,
+}
+
+impl HubPorts {
+    fn read() -> Self {
+        let env = std::env::var("ANTIGRAVITY_LS_ADDRESS")
+            .ok()
+            .and_then(|a| a.rsplit_once(':').and_then(|(_, p)| p.trim().parse::<u16>().ok()));
+        let daemon = crate::config::find_app_data_dir().join("daemon");
+        let mut out = Self { env, ..Self::default() };
+        for (http, https) in crate::ls::daemon_ports(&daemon) {
+            out.http.push(http);
+            out.https.extend(https);
+        }
+        let names = std::fs::read_dir(&daemon).into_iter().flatten().flatten();
+        for e in names {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(port) =
+                name.strip_prefix("hub_").and_then(|r| r.strip_suffix(".json")).and_then(|p| p.parse().ok())
+            {
+                out.http.push(port);
+            }
+        }
+        out
+    }
+
+    fn has(&self, port: u16) -> bool {
+        self.env == Some(port) || self.http.contains(&port) || self.https.contains(&port)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Window {
+    /// An Antigravity window: inject.
+    Main,
+    /// `https://127.0.0.1` on a port that is not the language_server's: an SSH remote window, or a
+    /// local HTTPS dev page in the built-in browser. Injected only if the page says it is an SSH
+    /// window (see [`SSH_WINDOW_PROBE`]).
+    Probe,
+    /// Anything else (built-in browser pages, DevTools…): left alone.
+    No,
+}
+
+/// The main window is served by the local language_server: `https://127.0.0.1:<HTTPS port>/` up to
+/// Antigravity 2.39, `http://127.0.0.1:<HTTP port>/` since 2.40.0. Built-in browser pages can be
+/// `http(s)://127.0.0.1:<port>/` too, so the port must be the language_server's. Two exceptions:
+/// - SSH remote windows are https on a port we cannot predict: probed first ([`Window::Probe`]);
+/// - with no `httpsPort` known (language_servers before 2.35 write no discovery file), any https
+///   loopback page is taken, as before.
+fn classify(kind: &str, url: &str, hub: &HubPorts) -> Window {
+    if kind != "page" {
+        return Window::No;
+    }
+    let (secure, rest) = if let Some(r) = url.strip_prefix("https://127.0.0.1:") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://127.0.0.1:") {
+        (false, r)
+    } else {
+        return Window::No;
+    };
+    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let Ok(port) = rest[..digits].parse::<u16>() else { return Window::No };
+    if !rest[digits..].is_empty() && !rest[digits..].starts_with('/') {
+        return Window::No;
+    }
+    if hub.has(port) {
+        Window::Main
+    } else if !secure {
+        Window::No
+    } else if hub.https.is_empty() {
+        Window::Main
+    } else {
+        Window::Probe
+    }
+}
+
+/// Read-only check run in a [`Window::Probe`] page before anything is injected: Antigravity 2.38+
+/// SSH remote windows expose `window.sshRemote.kind === 'ssh'` from their preload.
+const SSH_WINDOW_PROBE: &str = "!!(window.sshRemote && window.sshRemote.kind === 'ssh')";
+/// A page that failed the probe is not probed again for this long.
+const PROBE_AGAIN_AFTER: Duration = Duration::from_secs(60);
+
+fn is_ssh_window(ws_url: &str) -> Result<bool, String> {
+    let mut ws = connect_ws(ws_url, Duration::from_millis(200))?;
+    let req = json!({ "id": 1, "method": "Runtime.evaluate", "params": { "expression": SSH_WINDOW_PROBE, "returnByValue": true } });
+    ws.send(Message::text(req.to_string())).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut answer = Ok(false);
+    while Instant::now() < deadline {
+        match ws.read() {
+            Ok(Message::Text(t)) => {
+                let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else { continue };
+                if v["id"].as_u64() == Some(1) {
+                    answer = Ok(v["result"]["result"]["value"] == true);
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => {
+                answer = Err(e.to_string());
+                break;
+            }
+        }
+    }
+    let _ = ws.close(None);
+    answer
+}
+
+/// What the debug port's other pages are, for the one-time "no main window" log line: the origin
+/// of loopback pages, only the scheme of anything else (no browsing history in the log).
+fn describe_pages(targets: &[Value]) -> String {
+    let list: Vec<String> = targets
+        .iter()
+        .filter(|t| t["type"].as_str() == Some("page"))
+        .map(|t| {
+            let url = t["url"].as_str().unwrap_or("");
+            let (scheme, rest) = url.split_once("://").unwrap_or((url, ""));
+            let host = rest.split('/').next().unwrap_or("");
+            let name = host.rsplit_once(':').map_or(host, |(h, _)| h);
+            if matches!(name, "127.0.0.1" | "localhost") { format!("{scheme}://{host}") } else { format!("{scheme}:") }
+        })
+        .collect();
+    if list.is_empty() { "none".into() } else { list.join(", ") }
+}
+
+/// The debug port answers but no main window was recognized for this long: most likely
+/// Antigravity changed its window address again, which the status line has to say.
+const NO_WINDOW_AFTER: Duration = Duration::from_secs(60);
 
 fn list_pages(port: u16) -> Option<Vec<Value>> {
     // 4s timeout avoids false port-down readings when the machine is temporarily busy.
@@ -237,16 +379,30 @@ pub fn run(shared: SharedRef) {
     let connected_frames: Arc<Mutex<HashSet<String>>> = Arc::default();
     let frame_fail_at: Arc<Mutex<HashMap<String, Instant>>> = Arc::default();
     let mut panel_checks: HashMap<String, PanelCheck> = HashMap::new();
+    // `Window::Probe` pages that are not SSH windows (local HTTPS dev pages), with when they were
+    // probed; the probe threads report them through `probe_rejects`.
+    let mut not_ssh: HashMap<String, Instant> = HashMap::new();
+    let probe_rejects: Arc<Mutex<Vec<String>>> = Arc::default();
+    // Since when the port answered without any main window attached (`None` while one is).
+    let mut no_window_since: Option<Instant> = None;
+    let mut no_window_logged = false;
 
     loop {
         let panel_port = shared.0.lock().map(|s| s.panel_port).unwrap_or(0);
+        if let Ok(mut r) = probe_rejects.lock() {
+            for id in r.drain(..) {
+                not_ssh.insert(id, Instant::now());
+            }
+        }
+        not_ssh.retain(|_, at| at.elapsed() < PROBE_AGAIN_AFTER);
         let (port_ok, status) = match devtools_port() {
             None => (false, "no debugging port: launch Antigravity with --remote-debugging-port=0".to_string()),
             Some(port) => match list_pages(port) {
                 None => (false, format!("debugging port {port} not answering (stale DevToolsActivePort?)")),
                 Some(targets) => {
+                    let hub = HubPorts::read();
                     let mut seen_panels: HashSet<String> = HashSet::new();
-                    for t in targets {
+                    for t in &targets {
                         let kind = t["type"].as_str().unwrap_or("");
                         let url = t["url"].as_str().unwrap_or("");
                         let id = t["id"].as_str().unwrap_or("").to_string();
@@ -255,19 +411,29 @@ pub fn run(shared: SharedRef) {
                             continue;
                         }
 
-                        // 1. Main Antigravity pages: statusline + i18n
-                        if kind == "page" && !url.starts_with("devtools://") && !url.starts_with("data:") {
-                            if !connected.lock().map(|mut c| c.insert(id.clone())).unwrap_or(false) {
+                        // 1. Main Antigravity windows: statusline + i18n
+                        let window = classify(kind, url, &hub);
+                        if window != Window::No {
+                            let rejected = window == Window::Probe
+                                && not_ssh.get(&id).is_some_and(|at| at.elapsed() < PROBE_AGAIN_AFTER);
+                            if rejected || !connected.lock().map(|mut c| c.insert(id.clone())).unwrap_or(false) {
                                 continue;
                             }
                             let (shared, connected, url) = (shared.clone(), connected.clone(), url.to_string());
+                            let rejects = probe_rejects.clone();
                             thread::spawn(move || {
-                                if let Err(e) = run_page(&id, &url, &ws, &shared) {
+                                let go = window == Window::Main || is_ssh_window(&ws).unwrap_or(false);
+                                if !go {
+                                    if let Ok(mut r) = rejects.lock() {
+                                        r.push(id.clone());
+                                    }
+                                } else if let Err(e) = run_page(&id, &url, &ws, &shared) {
                                     eprintln!("[agy-statusline] cdp page {}: {e}", &id[..id.len().min(8)]);
                                 }
                                 if let Ok(mut s) = shared.0.lock() {
                                     s.panes.remove(&id);
                                     s.pages.remove(&id);
+                                    s.page_hidden.remove(&id);
                                 }
                                 if let Ok(mut c) = connected.lock() {
                                     c.remove(&id);
@@ -323,10 +489,33 @@ pub fn run(shared: SharedRef) {
                     }
 
                     let n = connected.lock().map(|c| c.len()).unwrap_or(0);
-                    (true, format!("port {port}, {n} page(s) attached"))
+                    if n > 0 {
+                        no_window_since = None;
+                        no_window_logged = false;
+                        (true, format!("port {port}, {n} page(s) attached"))
+                    } else {
+                        let since = *no_window_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= NO_WINDOW_AFTER {
+                            if !no_window_logged {
+                                no_window_logged = true;
+                                eprintln!(
+                                    "[agy-statusline] debug port {port} is up but no Antigravity main window was recognized; pages: {}",
+                                    describe_pages(&targets)
+                                );
+                            }
+                            (true, format!("port {port}, no Antigravity main window recognized"))
+                        } else {
+                            (true, format!("port {port}, 0 page(s) attached"))
+                        }
+                    }
                 }
             },
         };
+        if !port_ok {
+            // Count the 60s from when the port answers, not from when the sidecar started.
+            no_window_since = None;
+            no_window_logged = false;
+        }
         if let Ok(mut s) = shared.0.lock() {
             s.cdp_status = status;
             if s.cdp_port_ok != Some(port_ok) {
@@ -429,7 +618,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
             page.send(
                 "Runtime.evaluate",
                 json!({
-                    "expression": "(() => { const p = window.__agyBar ? window.__agyBar.panes() : null; if (p) p.seasonOk = !!(window.__agySeason && window.__agySeason.configured && window.__agySeason.configured()); return p; })()",
+                    "expression": "(() => { const p = window.__agyBar ? window.__agyBar.panes() : null; if (p) { p.seasonOk = !!(window.__agySeason && window.__agySeason.configured && window.__agySeason.configured()); p.hid = document.visibilityState === 'hidden'; } return p; })()",
                     "returnByValue": true
                 }),
             )?;
@@ -476,6 +665,11 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                 if poll_id.is_some() && v["id"].as_u64() == poll_id {
                     poll_id = None;
                     let r = &v["result"]["result"]["value"];
+                    if let Some(hid) = r["hid"].as_bool()
+                        && let Ok(mut s) = shared.0.lock()
+                    {
+                        s.page_hidden.insert(id.to_string(), hid);
+                    }
                     if r["seasonOk"] == false && season_applied.as_ref().is_some_and(SeasonTheme::is_active) {
                         season_applied = None;
                     }
@@ -711,6 +905,46 @@ mod tests {
         assert_eq!(panel_iframe_port("plugin://agy-statusline--statusline-54321/index.html"), Some(54321));
         assert_eq!(panel_iframe_port("plugin://swarm--core-19847/"), None);
         assert_eq!(panel_iframe_port("plugin://agy-zh-pack--core-19847/"), None);
+    }
+
+    #[test]
+    fn recognizes_main_windows_but_not_built_in_browser_pages() {
+        let hub = HubPorts { env: None, http: vec![51742], https: vec![51741] };
+        let c = |url: &str| classify("page", url, &hub);
+        // ≤ 2.39: https on the language_server's HTTPS port; 2.40.0: http on its HTTP port.
+        assert_eq!(c("https://127.0.0.1:51741/"), Window::Main);
+        assert_eq!(c("https://127.0.0.1:51741/c/2b5d?x=1"), Window::Main);
+        assert_eq!(c("http://127.0.0.1:51742/"), Window::Main);
+        assert_eq!(c("http://127.0.0.1:51742"), Window::Main);
+        // https on another port: an SSH remote window or a local HTTPS dev page, probed first.
+        assert_eq!(c("https://127.0.0.1:5173/"), Window::Probe);
+        // Built-in browser: local http dev servers and any other site.
+        assert_eq!(c("http://127.0.0.1:5173/"), Window::No);
+        assert_eq!(c("http://localhost:51742/"), Window::No);
+        assert_eq!(c("https://example.com/"), Window::No);
+        assert_eq!(c("http://127.0.0.1:51742.evil.test/"), Window::No);
+        assert_eq!(c("devtools://devtools/bundled/inspector.html"), Window::No);
+        assert_eq!(c("about:blank"), Window::No);
+        assert_eq!(classify("iframe", "http://127.0.0.1:51742/", &hub), Window::No);
+        assert_eq!(classify("webview", "https://127.0.0.1:51741/", &hub), Window::No);
+        // The sidecar's own language_server address counts too.
+        let env = HubPorts { env: Some(40000), http: vec![], https: vec![51741] };
+        assert_eq!(classify("page", "http://127.0.0.1:40000/", &env), Window::Main);
+        // No HTTPS port known (language_servers before 2.35): any https loopback page, as before.
+        let old = HubPorts { env: Some(40000), http: vec![], https: vec![] };
+        assert_eq!(classify("page", "https://127.0.0.1:5173/", &old), Window::Main);
+        assert_eq!(classify("page", "http://127.0.0.1:5173/", &old), Window::No);
+    }
+
+    #[test]
+    fn describes_pages_without_leaking_remote_urls() {
+        let t = vec![
+            json!({ "type": "page", "url": "http://127.0.0.1:5173/admin?token=x" }),
+            json!({ "type": "page", "url": "https://mail.example.com/inbox/42" }),
+            json!({ "type": "iframe", "url": "plugin://swarm--core-1/" }),
+        ];
+        assert_eq!(describe_pages(&t), "http://127.0.0.1:5173, https:");
+        assert_eq!(describe_pages(&[]), "none");
     }
 
     #[test]
