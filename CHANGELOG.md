@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [v0.5.9] - 2026-12-15
+
 ### 新增 (Added)
 - **自动更新插件（`Settings → 更新与在线数据 → 自动更新插件`，默认关闭；参考 `agy-zh-pack` v2.0.35）**：打开后，新版本发布满 1 天才自动安装，期间若发版有问题可先撤回；安装走与「更新」按钮相同的流程（核对 `SHA256SUMS`、先备份再替换、Antigravity 自动重启 sidecar）。需要同时打开「自动检查插件更新」；版本信息超过 12 小时未刷新时先重新检查，同一版本安装失败后至少隔 6 小时再试（记录在 `plugin_data/agy-statusline/auto-update.json`），开发目录（`.git` 检出）不自动更新。自动安装完成后，等没有对话在运行（连续 30 秒）再重启插件进程，避免状态栏在回答中途闪一下，最多等 2 小时；手动点「更新」仍立即重启。重启后在一个前台窗口的底部提示一次「agy-statusline 已自动更新到 vX」，后台窗口不提示；`Settings` 的更新说明标注「已自动更新」；只在版本信息够新、到时间真的会装时才显示安装时间，不会出现已经过去的时间。未移植上游 v2.0.34 的逐个文件进度。
 - **额度数字可切换已用或剩余（`Settings → 输入框状态栏 → 额度数字`；参考 `agy-zh-pack` v2.0.33 / issue #12）**：选「剩余」后，状态栏与 `Overview` 的进度条和百分比改为剩下的比例，悬停提示写「剩余 X%（已用 Y%）」，每周额度的节奏箭头随之反向（用得比匀速快时剩余以 `↓` 表示，颜色不变）；颜色仍按已用比例变黄、变红。默认「已用」，与原先一致。
@@ -179,7 +181,8 @@
 - 统一由实时引擎驱动右侧辅助面板，移除旧版 transcript 桥接代码。
 - 修复 Antigravity 重启后查找未加载对话、按模型列表匹配首页额度组、跟随系统明暗主题、`language_server` 断开后自动退出以及面板轮询同步等问题。
 
-[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.8...HEAD
+[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.9...HEAD
+[v0.5.9]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.8...v0.5.9
 [v0.5.8]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.7...v0.5.8
 [v0.5.7]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.6...v0.5.7
 [v0.5.6]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.5...v0.5.6
