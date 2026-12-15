@@ -553,6 +553,56 @@ mod tests {
     }
 
     #[test]
+    fn pinned_gemini_quota_takes_every_gemini_bucket_whatever_group_holds_it() {
+        let (mut e, ids) = view_fixture();
+        let panes = HashSet::from([ids.root.clone(), ids.running.clone()]);
+        let cfg = Config { quota_source: "gemini".into(), ..view_config() };
+        let shown = |e: &Engine, id: &str| -> (Vec<String>, Option<String>) {
+            let bar = serde_json::to_value(e.build_payload(&panes, &cfg, None, clock())).unwrap();
+            let v = &bar["views"][id];
+            let qs = v["quota"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|q| q["bucketId"].as_str().unwrap_or("").to_string())
+                .collect();
+            (qs, v["quotaLabel"].as_str().map(str::to_string))
+        };
+        // Gemini split over two groups, with the API's bucket ids; the third-party group's name
+        // mentions Gemini too but its buckets are 3p-.
+        e.quota = json!({ "groups": [
+            { "displayName": "Gemini Pro", "description": "Gemini 4 Neon", "buckets": [
+                { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.3 },
+            ]},
+            { "displayName": "Claude and GPT (not Gemini)", "description": "Claude Opus 5.5, GPT-6", "buckets": [
+                { "bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.9 },
+            ]},
+            { "displayName": "Gemini Flash", "description": "Gemini 4 Flash", "buckets": [
+                { "bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.55 },
+            ]},
+        ]});
+        let both = vec!["gemini-5h".to_string(), "gemini-weekly".to_string()];
+        assert_eq!(shown(&e, &ids.running), (both.clone(), Some("Gemini".into())));
+        assert_eq!(shown(&e, &ids.root), (both, None));
+
+        // No bucket ids: every group Gemini by name, never the third-party one.
+        for g in e.quota["groups"].as_array_mut().unwrap() {
+            for b in g["buckets"].as_array_mut().unwrap() {
+                b.as_object_mut().unwrap().remove("bucketId");
+            }
+        }
+        let bar = serde_json::to_value(e.build_payload(&panes, &cfg, None, clock())).unwrap();
+        let windows: Vec<&str> = bar["views"][&ids.running]["quota"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|q| q["window"].as_str().unwrap())
+            .collect();
+        assert_eq!(windows, vec!["5h", "weekly"]);
+        assert_eq!(bar["views"][&ids.running]["quotaModel"]["name"], "Claude and GPT (not Gemini)");
+    }
+
+    #[test]
     fn snapshot_diff_tolerates_rounding_but_not_changes() {
         let e = json!({ "a": [1.0, { "b": 0.1 }], "c": "x" });
         assert_eq!(diff("$", &e, &json!({ "a": [1.0, { "b": 0.1 + 1e-15 }], "c": "x" })), None);

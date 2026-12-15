@@ -22,7 +22,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const REPO: &str = "BlueOcean223/agy-statusline";
 const UPSTREAM_DATA_REPO: &str = "ncdeng/agy-zh-pack";
@@ -42,6 +42,13 @@ const AUTO_RETRY_MS: i64 = 6 * 3600 * 1000;
 /// fresh check rather than install a release that may have been withdrawn since.
 const AUTO_FRESH_MS: i64 = 12 * 3600 * 1000;
 const AUTO_TICK: Duration = Duration::from_secs(10 * 60);
+/// After an automatic install, the sidecar restarts once no conversation has been running for
+/// this long (checked every [`RESTART_POLL`]), so the status bar does not blink mid-answer...
+const RESTART_QUIET: Duration = Duration::from_secs(30);
+const RESTART_POLL: Duration = Duration::from_secs(10);
+/// ...but no later than this after the install, so a stuck "running" state cannot hold the old
+/// version forever.
+const RESTART_MAX_WAIT: Duration = Duration::from_secs(2 * 3600);
 
 const DATA_MIRRORS: &[&str] = &[
     "https://cdn.jsdelivr.net/gh/ncdeng/agy-zh-pack@main/",
@@ -116,8 +123,12 @@ struct UpdaterRuntime {
     installing: bool,
     /// Whether the install in progress was started by the automatic update.
     installing_auto: bool,
+    /// A new version is installed and the sidecar restarts once no conversation runs.
+    restart_pending: bool,
     syncing_data: bool,
     plugin_data: Option<PathBuf>,
+    /// The live state, so an automatic install can wait for running conversations to finish.
+    shared: Option<SharedRef>,
 }
 
 static RUNTIME: OnceLock<Arc<Mutex<UpdaterRuntime>>> = OnceLock::new();
@@ -470,6 +481,7 @@ pub fn start_install_release(plugin_data: PathBuf) -> Result<String, String> {
 }
 
 fn start_install(plugin_data: PathBuf, auto: bool) -> Result<String, String> {
+    let shared = runtime().lock().ok().and_then(|rt| rt.shared.clone());
     let root = plugin_root().ok_or_else(|| "未识别到插件安装目录，无法原地更新".to_string())?;
     if is_dev_checkout(&root) {
         return Err("当前运行在开发仓库目录（含 .git），请使用 git pull && cargo build --release 更新".into());
@@ -478,6 +490,9 @@ fn start_install(plugin_data: PathBuf, auto: bool) -> Result<String, String> {
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
         if rt.installing {
             return Err("更新正在进行中".into());
+        }
+        if rt.restart_pending {
+            return Err("新版本已装好，等对话结束后插件会自动重启".into());
         }
         let info = rt.release.clone();
         if info.latest.is_empty() || cmp_ver(&info.latest, CURRENT_VERSION) != std::cmp::Ordering::Greater {
@@ -496,17 +511,30 @@ fn start_install(plugin_data: PathBuf, auto: bool) -> Result<String, String> {
 
     thread::spawn(move || {
         let res = do_install_release(&plugin_data, &root, &rel);
-        if let Ok(mut rt) = runtime().lock() {
-            rt.installing = false;
-        }
         match res {
             Ok(()) => {
+                // `restart_pending` keeps "Update" and the automatic check from installing the
+                // same version again while an automatic install waits for conversations to finish.
+                if let Ok(mut rt) = runtime().lock() {
+                    rt.installing = false;
+                    rt.restart_pending = true;
+                }
                 set_install_state(&plugin_data, "installed", &rel.latest, None);
+                if auto && let Some(shared) = &shared {
+                    eprintln!(
+                        "[agy-statusline] auto update: v{} installed, restarting once no conversation runs",
+                        rel.latest
+                    );
+                    wait_until_idle(shared);
+                }
                 eprintln!("[agy-statusline] updated v{CURRENT_VERSION} -> v{}, restarting sidecar", rel.latest);
                 thread::sleep(Duration::from_millis(1500));
                 std::process::exit(0);
             }
             Err(e) => {
+                if let Ok(mut rt) = runtime().lock() {
+                    rt.installing = false;
+                }
                 eprintln!("[agy-statusline] update failed: {e}");
                 set_install_state(&plugin_data, "failed", &rel.latest, Some(e));
             }
@@ -520,6 +548,28 @@ fn start_install(plugin_data: PathBuf, auto: bool) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------- automatic updates
+
+/// Whether an automatically installed update may restart the sidecar now: once no conversation
+/// has run for [`RESTART_QUIET`], or [`RESTART_MAX_WAIT`] after the install whatever runs.
+fn restart_ready(running: usize, quiet_for: Duration, waited: Duration) -> bool {
+    waited >= RESTART_MAX_WAIT || (running == 0 && quiet_for >= RESTART_QUIET)
+}
+
+/// Blocks until [`restart_ready`] says the sidecar may restart.
+fn wait_until_idle(shared: &SharedRef) {
+    let start = Instant::now();
+    let mut quiet_since = Instant::now();
+    loop {
+        let running = shared.0.lock().map(|s| s.running).unwrap_or(0);
+        if running > 0 {
+            quiet_since = Instant::now();
+        }
+        if restart_ready(running, quiet_since.elapsed(), start.elapsed()) {
+            return;
+        }
+        thread::sleep(RESTART_POLL);
+    }
+}
 
 fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s.trim()).ok().map(|d| d.timestamp_millis())
@@ -549,6 +599,30 @@ fn auto_due(now: i64, cfg: &Config, rel: &ReleaseInfo, last: &AutoAttempt, insta
     at > 0 && now >= at
 }
 
+/// The install time to show in Settings (epoch ms), 0 when none can be promised. A time that has
+/// passed is shown only while [`auto_due`] would install now (as "soon"); with stale release info
+/// or an install in progress, nothing is promised until the next check.
+fn auto_shown_at(
+    now: i64,
+    cfg: &Config,
+    rel: &ReleaseInfo,
+    last: &AutoAttempt,
+    installing: bool,
+    current: &str,
+) -> i64 {
+    if !cfg.auto_update || !cfg.online_updates || installing {
+        return 0;
+    }
+    if rel.error.is_some() || rel.latest.is_empty() || cmp_ver(&rel.latest, current) != std::cmp::Ordering::Greater {
+        return 0;
+    }
+    if rel.asset_url.is_empty() || rel.sha256_url.is_empty() {
+        return 0;
+    }
+    let at = auto_at(rel, last);
+    if at > now || (at > 0 && auto_due(now, cfg, rel, last, installing, current)) { at } else { 0 }
+}
+
 fn read_auto_attempt(plugin_data: &Path) -> AutoAttempt {
     fs::read_to_string(plugin_data.join("auto-update.json"))
         .ok()
@@ -572,7 +646,7 @@ fn auto_tick(plugin_data: &Path) {
         let _ = check_release(plugin_data);
     }
     let (rel, installing) = match runtime().lock() {
-        Ok(rt) => (rt.release.clone(), rt.installing),
+        Ok(rt) => (rt.release.clone(), rt.installing || rt.restart_pending),
         Err(_) => return,
     };
     let last = read_auto_attempt(plugin_data);
@@ -968,6 +1042,7 @@ pub fn start_background(plugin_data: PathBuf, shared: SharedRef) {
     cleanup_old_binaries();
     if let Ok(mut rt) = runtime().lock() {
         rt.plugin_data = Some(plugin_data.clone());
+        rt.shared = Some(shared.clone());
     }
 
     // Restore cached release/sync metadata for instant UI display.
@@ -1056,8 +1131,9 @@ pub fn status_json(plugin_data: &Path) -> Value {
         "onlineDataSync": cfg.online_data_sync,
         "autoUpdate": cfg.auto_update,
         // When the available release installs automatically (epoch ms; 0 = not scheduled).
-        "autoAt": if available && cfg.auto_update && cfg.online_updates && can_self_update {
-            auto_at(&rt.release, &rt.plugin_data.as_deref().map(read_auto_attempt).unwrap_or_default())
+        "autoAt": if can_self_update {
+            let last = rt.plugin_data.as_deref().map(read_auto_attempt).unwrap_or_default();
+            auto_shown_at(now_ms(), &cfg, &rt.release, &last, rt.installing || rt.restart_pending, CURRENT_VERSION)
         } else {
             0
         },
@@ -1066,6 +1142,7 @@ pub fn status_json(plugin_data: &Path) -> Value {
         "devCheckout": dev_checkout,
         "checking": rt.checking_release,
         "installing": rt.installing,
+        "restartPending": rt.restart_pending,
         "syncingData": rt.syncing_data,
         "release": rt.release,
         "install": rt.install,
@@ -1158,6 +1235,40 @@ mod tests {
             checked_at,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn settings_never_show_an_automatic_install_time_that_has_passed_without_installing() {
+        let published = parse_rfc3339_ms("2026-12-15T02:00:00Z").unwrap();
+        let (day, hour) = (24 * 3600 * 1000, 3600 * 1000);
+        let at = published + day;
+        let on = Config { auto_update: true, ..Default::default() };
+        let none = AutoAttempt::default();
+        let shown =
+            |now: i64, rel: &ReleaseInfo, installing: bool| auto_shown_at(now, &on, rel, &none, installing, "0.5.8");
+
+        // Ahead of time: the planned time, even with release info that will be refreshed by then.
+        assert_eq!(shown(at - hour, &release("2026-12-15T02:00:00Z", at - 13 * hour), false), at);
+        // Time has come and the info is fresh: still shown (Settings says "soon"), as auto_due installs.
+        let fresh = release("2026-12-15T02:00:00Z", at + hour);
+        assert!(auto_due(at + 2 * hour, &on, &fresh, &none, false, "0.5.8"));
+        assert_eq!(shown(at + 2 * hour, &fresh, false), at);
+        // Time has come but the info is stale or an install runs: nothing promised.
+        assert_eq!(shown(at + 14 * hour, &fresh, false), 0);
+        assert_eq!(shown(at + 2 * hour, &fresh, true), 0);
+        // Off, no newer version, or no package: nothing.
+        assert_eq!(auto_shown_at(at - hour, &Config::default(), &fresh, &none, false, "0.5.8"), 0);
+        assert_eq!(shown(at - hour, &ReleaseInfo { latest: "0.5.8".into(), ..fresh.clone() }, false), 0);
+        assert_eq!(shown(at - hour, &ReleaseInfo { sha256_url: String::new(), ..fresh.clone() }, false), 0);
+    }
+
+    #[test]
+    fn automatic_install_restarts_once_nothing_runs_or_after_the_longest_wait() {
+        let s = Duration::from_secs;
+        assert!(!restart_ready(1, s(0), s(60)), "a conversation is running");
+        assert!(!restart_ready(0, s(10), s(60)), "it only just stopped");
+        assert!(restart_ready(0, RESTART_QUIET, s(60)));
+        assert!(restart_ready(3, s(0), RESTART_MAX_WAIT), "never held past the longest wait");
     }
 
     #[test]

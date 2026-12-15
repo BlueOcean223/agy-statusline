@@ -11,7 +11,7 @@ use crate::miss::{MissInfo, miss_scan};
 use crate::pricing::{Cost, Pricer};
 use crate::quota::{QuotaKind, group_of};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -319,16 +319,12 @@ impl<'a> ViewReq<'a> {
     fn quota_for(&self, call: Option<&LiveCall>) -> (Vec<QuotaView>, Option<String>, Option<QuotaGroup>) {
         let groups = self.eng.quota["groups"].as_array().map(Vec::as_slice).unwrap_or_default();
         let own = group_of(call.map(|c| &c.model), groups);
-        let pinned = (self.cfg.quota_source == "gemini")
-            .then(|| {
-                groups
-                    .iter()
-                    .find(|g| QuotaKind::of_group(g["displayName"].as_str().unwrap_or("")) == QuotaKind::Gemini)
-            })
-            .flatten();
+        let pinned = if self.cfg.quota_source == "gemini" { gemini_quota(groups) } else { None };
         match (pinned, own) {
-            (Some(pin), Some(own)) if !std::ptr::eq(pin, own) => (
-                quota_views(pin, self.clock.now),
+            // The model counts against a group the Gemini windows do not come from: label them,
+            // and keep the model's own group for the panel.
+            (Some((buckets, from)), Some(own)) if !from.iter().any(|g| std::ptr::eq(*g, own)) => (
+                quota_views(&buckets, self.clock.now),
                 Some("Gemini".to_string()),
                 Some(QuotaGroup {
                     name: own["displayName"].clone(),
@@ -336,7 +332,8 @@ impl<'a> ViewReq<'a> {
                     buckets: quota_views(own, self.clock.now),
                 }),
             ),
-            (Some(group), _) | (None, Some(group)) => (quota_views(group, self.clock.now), None, None),
+            (Some((buckets, _)), _) => (quota_views(&buckets, self.clock.now), None, None),
+            (None, Some(group)) => (quota_views(group, self.clock.now), None, None),
             (None, None) => (Vec::new(), None, None),
         }
     }
@@ -568,6 +565,28 @@ fn banked_reset_views(quota: &Value) -> Vec<BankedResetView> {
         .unwrap_or_default();
     rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     rows.into_iter().map(|(_, _, view)| view).collect()
+}
+
+/// The Gemini quota windows, for Settings › Quota source › Gemini, and the groups they come from.
+/// Like agy-zh-pack (PR #10), every bucket whose id starts with `gemini-` counts, in whichever
+/// group it sits, so a Gemini quota split over several groups is shown whole. Without such ids,
+/// the buckets of every group named as Gemini by [`QuotaKind::of_group`].
+fn gemini_quota(groups: &[Value]) -> Option<(Value, Vec<&Value>)> {
+    let collect = |keep: &dyn Fn(&Value, &Value) -> bool| {
+        let mut from = Vec::new();
+        let mut buckets = Vec::new();
+        for g in groups {
+            let bs: Vec<Value> =
+                g["buckets"].as_array().into_iter().flatten().filter(|b| keep(g, b)).cloned().collect();
+            if !bs.is_empty() {
+                from.push(g);
+                buckets.extend(bs);
+            }
+        }
+        (!buckets.is_empty()).then(|| (json!({ "buckets": buckets }), from))
+    };
+    collect(&|_, b| b["bucketId"].as_str().is_some_and(|id| QuotaKind::of_bucket_id(id.trim()) == QuotaKind::Gemini))
+        .or_else(|| collect(&|g, _| QuotaKind::of_group(g["displayName"].as_str().unwrap_or("")) == QuotaKind::Gemini))
 }
 
 fn quota_views(group: &Value, now: i64) -> Vec<QuotaView> {

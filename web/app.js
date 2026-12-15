@@ -2596,7 +2596,7 @@
       : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 9v4m0 4h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>';
 
     const quickUpdBtn = s?.available && s?.canSelfUpdate
-      ? `<button type="button" class="pill-btn sm pri" id="btn-banner-upd" ${s.installing ? 'disabled' : ''}>${s.installing ? tr('更新中…', 'Updating…') : tr('更新 v', 'Update v') + esc(rel.latest)}</button>`
+      ? `<button type="button" class="pill-btn sm pri" id="btn-banner-upd" ${s.installing || s.restartPending ? 'disabled' : ''}>${s.installing ? tr('更新中…', 'Updating…') : tr('更新 v', 'Update v') + esc(rel.latest)}</button>`
       : '';
 
     let diagHtml = '';
@@ -2723,7 +2723,7 @@
 
     let btnsHtml = `<button type="button" id="btn-check-upd" class="pill-btn sm" ${s.checking || s.installing ? 'disabled' : ''}>${s.checking ? tr('检查中…', 'Checking…') : tr('检查', 'Check')}</button>`;
     if (s.available && s.canSelfUpdate) {
-      btnsHtml += `<button type="button" id="btn-install-upd" class="pill-btn sm pri" ${s.installing ? 'disabled' : ''}>${s.installing ? tr('更新中…', 'Updating…') : tr('更新', 'Update')}</button>`;
+      btnsHtml += `<button type="button" id="btn-install-upd" class="pill-btn sm pri" ${s.installing || s.restartPending ? 'disabled' : ''}>${s.installing ? tr('更新中…', 'Updating…') : tr('更新', 'Update')}</button>`;
     }
     pBtns.innerHTML = btnsHtml;
 
@@ -2737,7 +2737,9 @@
           ? (inst.auto
             ? tr(`已自动更新到 v${esc(inst.version)}（${mdHm(inst.at_ms)}）`, `Updated to v${esc(inst.version)} automatically (${mdHm(inst.at_ms)})`)
             : tr(`已更新到 v${esc(inst.version)}（${mdHm(inst.at_ms)}）`, `Updated to v${esc(inst.version)} (${mdHm(inst.at_ms)})`))
-          : tr(`已安装 v${esc(inst.version)}，sidecar 将自动重启生效`, `Installed v${esc(inst.version)}; sidecar will restart automatically`),
+          : inst.auto
+            ? tr(`已自动安装 v${esc(inst.version)}，没有对话在运行时插件会自动重启生效`, `Installed v${esc(inst.version)} automatically; the plugin restarts once no conversation is running`)
+            : tr(`已安装 v${esc(inst.version)}，sidecar 将自动重启生效`, `Installed v${esc(inst.version)}; sidecar will restart automatically`),
         failed: tr(`更新失败：${esc(inst.error || '未知错误')}`, `Update failed: ${esc(inst.error || 'unknown error')}`),
       };
       pNotes.push(`<div class="${inst.status === 'failed' ? 'err' : 'ok'}">${map[inst.status] || esc(inst.status)}</div>`);

@@ -714,8 +714,28 @@
     const primary = t.querySelector(':scope > span:not(.google-symbols)');
     return ((primary ? primary.textContent : t.textContent) || '').trim();
   };
+  // Same rules as QuotaKind in src/quota.rs: a group is third-party when its name says Claude,
+  // GPT, 3p or third, else Gemini when it says Gemini; bucket ids start with "gemini-" or "3p-".
+  const groupKind = (name) => {
+    const low = String(name || '').toLowerCase();
+    return /(claude|gpt|3p|third)/.test(low) ? '3p' : low.includes('gemini') ? 'gemini' : 'other';
+  };
+  // Settings › Quota source › Gemini, as gemini_quota in src/live/view.rs: every bucket whose id
+  // starts with "gemini-", from whichever group (agy-zh-pack PR #10), else every Gemini-named group.
+  const geminiQuota = (groups) => {
+    const pick = (keep) => {
+      const from = [], qs = [];
+      for (const g of groups) {
+        const bs = (g.buckets || []).filter((b) => keep(g, b));
+        if (bs.length) { from.push(g); qs.push(...bs); }
+      }
+      qs.sort((x, y) => (x.window === '5h' ? 0 : 1) - (y.window === '5h' ? 0 : 1));
+      return qs.length ? { qs, from } : null;
+    };
+    return pick((g, b) => /^gemini-/.test(String(b.bucketId || '').trim())) || pick((g) => groupKind(g.name) === 'gemini');
+  };
   // The quota to show when the payload has no view for this conversation: the group of the
-  // selected model, or the Gemini group when Settings pins it (labelled when it is not the model's).
+  // selected model, or the Gemini quota when Settings pins it (labelled when not the model's).
   const homeQuota = (sel) => {
     const groups = (data && data.quotaGroups) || [];
     const s = String(sel || '').toLowerCase();
@@ -728,16 +748,12 @@
         }
       }
       if (!best) {
-        const is3p = /(claude|opus|sonnet|haiku|gpt)/.test(s);
-        best = groups.find((g) => {
-          const gn = String(g.name || '').toLowerCase();
-          return is3p ? /(claude|gpt|3p|third)/.test(gn) : gn.includes('gemini');
-        }) || null;
+        const kind = /(claude|opus|sonnet|haiku|gpt)/.test(s) ? '3p' : 'gemini';
+        best = groups.find((g) => groupKind(g.name) === kind) || null;
       }
     }
-    const pinned = data && data.opts && data.opts.quota_source === 'gemini'
-      ? groups.find((g) => String(g.name || '').toLowerCase().includes('gemini')) : null;
-    if (pinned) return { qs: pinned.buckets, label: best && best !== pinned ? 'Gemini' : '' };
+    const pinned = data && data.opts && data.opts.quota_source === 'gemini' ? geminiQuota(groups) : null;
+    if (pinned) return { qs: pinned.qs, label: best && !pinned.from.includes(best) ? 'Gemini' : '' };
     const g = best || groups[0];
     return { qs: g ? g.buckets : [], label: '' };
   };
