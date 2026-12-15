@@ -361,10 +361,18 @@ pub struct Config {
     pub relaunch_mode: String,
     /// Periodically check GitHub Releases for new versions of agy-statusline.
     pub online_updates: bool,
+    /// Install a new release automatically once it has been out for a day (needs `online_updates`;
+    /// off by default, following `agy-zh-pack` v2.0.35).
+    pub auto_update: bool,
     /// Periodically sync i18n dictionary & prices.json from ncdeng/agy-zh-pack.
     pub online_data_sync: bool,
     /// Highlight single model calls at or above this USD threshold (0 disables the alert).
     pub costly_call_usd: f64,
+    /// Which quota group the status bar and the Overview card show: `auto` (the group the current
+    /// model counts against) | `gemini` (always the Gemini group), following `agy-zh-pack` v2.0.33.
+    pub quota_source: String,
+    /// Whether quota numbers show what is `used` (default) or what is `left`.
+    pub quota_number: String,
     pub models: Vec<ModelRule>,
 }
 
@@ -421,8 +429,11 @@ impl Default for Config {
             panel_lang: "zh".into(),
             relaunch_mode: "never".into(),
             online_updates: true,
+            auto_update: false,
             online_data_sync: true,
             costly_call_usd: 0.50,
+            quota_source: "auto".into(),
+            quota_number: "used".into(),
             models: default_model_rules(),
         }
     }
@@ -443,14 +454,31 @@ pub struct ConfigPatch {
     pub panel_lang: Option<String>,
     pub relaunch_mode: Option<String>,
     pub online_updates: Option<bool>,
+    pub auto_update: Option<bool>,
     pub online_data_sync: Option<bool>,
     pub costly_call_usd: Option<f64>,
+    pub quota_source: Option<String>,
+    pub quota_number: Option<String>,
 }
 
 fn sanitize_relaunch_mode(s: &str) -> String {
     match s {
         "ask" | "auto" | "never" => s.to_string(),
         _ => "never".to_string(),
+    }
+}
+
+fn sanitize_quota_source(s: &str) -> String {
+    match s {
+        "auto" | "gemini" => s.to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+fn sanitize_quota_number(s: &str) -> String {
+    match s {
+        "used" | "left" => s.to_string(),
+        _ => "used".to_string(),
     }
 }
 
@@ -958,6 +986,8 @@ pub fn load_config(plugin_data: &Path) -> Config {
             cfg.season.sanitize();
             cfg.panel_lang = sanitize_panel_lang(&cfg.panel_lang);
             cfg.relaunch_mode = sanitize_relaunch_mode(&cfg.relaunch_mode);
+            cfg.quota_source = sanitize_quota_source(&cfg.quota_source);
+            cfg.quota_number = sanitize_quota_number(&cfg.quota_number);
             if !cfg.costly_call_usd.is_finite() || cfg.costly_call_usd < 0.0 {
                 cfg.costly_call_usd = 0.50;
             }
@@ -1018,8 +1048,17 @@ pub fn apply_config_patch(plugin_data: &Path, patch: ConfigPatch) -> Config {
     if let Some(v) = patch.online_updates {
         cfg.online_updates = v;
     }
+    if let Some(v) = patch.auto_update {
+        cfg.auto_update = v;
+    }
     if let Some(v) = patch.online_data_sync {
         cfg.online_data_sync = v;
+    }
+    if let Some(v) = patch.quota_source {
+        cfg.quota_source = sanitize_quota_source(&v);
+    }
+    if let Some(v) = patch.quota_number {
+        cfg.quota_number = sanitize_quota_number(&v);
     }
     if let Some(v) = patch.costly_call_usd
         && v.is_finite()
@@ -1201,6 +1240,41 @@ mod tests {
         cfg.ui_zh = true;
         assert_eq!(cfg.effective_panel_lang(), "zh");
         assert!(cfg.toolbar_shortcut);
+    }
+
+    #[test]
+    fn auto_update_and_quota_display_options_default_sanitize_and_patch() {
+        let def = Config::default();
+        assert!(!def.auto_update, "automatic plugin updates are off by default");
+        assert_eq!((def.quota_source.as_str(), def.quota_number.as_str()), ("auto", "used"));
+
+        // An older config.toml without the new keys loads with the defaults.
+        let old: Config = toml::from_str("online_updates = true\n").unwrap();
+        assert!(!old.auto_update);
+        assert_eq!((old.quota_source.as_str(), old.quota_number.as_str()), ("auto", "used"));
+
+        assert_eq!(sanitize_quota_source("gemini"), "gemini");
+        assert_eq!(sanitize_quota_source("3p"), "auto");
+        assert_eq!(sanitize_quota_number("left"), "left");
+        assert_eq!(sanitize_quota_number("remaining"), "used");
+
+        let dir = std::env::temp_dir().join(format!("agy-cfg-quota-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let patch = ConfigPatch {
+            auto_update: Some(true),
+            quota_source: Some("gemini".into()),
+            quota_number: Some("left".into()),
+            ..Default::default()
+        };
+        let cfg = apply_config_patch(&dir, patch);
+        assert!(cfg.auto_update);
+        let back = load_config(&dir);
+        assert!(back.auto_update);
+        assert_eq!((back.quota_source.as_str(), back.quota_number.as_str()), ("gemini", "left"));
+        let cfg = apply_config_patch(&dir, ConfigPatch { quota_source: Some("both".into()), ..Default::default() });
+        assert_eq!(cfg.quota_source, "auto");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

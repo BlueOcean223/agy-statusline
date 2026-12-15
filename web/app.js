@@ -645,27 +645,44 @@
     const quotaReadTitle = quotaAt
       ? ` title="${esc(tr(`读数时间 ${mdHm(quotaAt)}（用过模型后约 5 分钟读一次，空闲时 1 小时一次，窗口在后台时更少）`, `Read at ${mdHm(quotaAt)} (every ~5 min after model use, hourly when idle, less in the background)`))}"`
       : '';
-    const quotaRows = (v.quota || []).map((q) => {
-      const label = q.window === '5h' ? tr('5 小时窗口', '5-hour window') : q.window === 'weekly' ? tr('每周窗口', 'Weekly window') : q.window;
+    // Settings › quota number: show the used share (default) or what is left. Colours still follow used.
+    const qLeft = activeConfig(p).quota_number === 'left';
+    const quotaRow = (q, i, label) => {
+      const win = q.window === '5h' ? tr('5 小时窗口', '5-hour window') : q.window === 'weekly' ? tr('每周窗口', 'Weekly window') : q.window;
+      const name = i === 0 && label ? label + ' · ' + win : win;
+      const shown = qLeft ? Math.max(0, 1 - (q.used || 0)) : (q.used || 0);
+      const qColor = q.used >= 0.9 ? 'var(--k-crit)' : q.used >= 0.7 ? 'var(--k-warn)' : 'var(--k-quota)';
+      // Ahead of an even pace means used climbs faster, so remaining falls faster.
+      const paceArrow = (up) => (up !== qLeft ? '↑' : '↓');
       const pacePill = q.pace == null || Math.abs(q.pace) < 0.01
         ? `<span class="tonal-tag" style="padding:1px 6px;font-size:10px">${tr('平稳', 'Even')}</span>`
         : q.pace > 0
-          ? `<span class="tonal-tag warn" style="padding:1px 6px;font-size:10px">↑${Math.round(q.pace * 100)}%</span>`
-          : `<span class="tonal-tag ok" style="padding:1px 6px;font-size:10px">↓${Math.round(-q.pace * 100)}%</span>`;
+          ? `<span class="tonal-tag warn" style="padding:1px 6px;font-size:10px">${paceArrow(true)}${Math.round(q.pace * 100)}%</span>`
+          : `<span class="tonal-tag ok" style="padding:1px 6px;font-size:10px">${paceArrow(false)}${Math.round(-q.pace * 100)}%</span>`;
       return `
         <div class="q-block"${quotaReadTitle}>
           <div class="q-head">
-            <span class="q-head-name">${esc(label)}</span>
+            <span class="q-head-name">${esc(name)}</span>
             <span class="q-head-val">
-              <b>${pct(q.used, 0)}</b>
+              <b>${pct(shown, 0)}</b>${qLeft ? ` <span style="color:var(--fg-muted)">${tr('剩余', 'left')}</span>` : ''}
               <span style="color:var(--fg-muted)">${q.resetMs ? tr(fmtLeft(q.resetMs) + ' 后重置', 'resets in ' + fmtLeft(q.resetMs)) : '—'}</span>
               ${pacePill}
             </span>
           </div>
-          <div class="q-track"><i style="width:${Math.min(100, (q.used || 0) * 100).toFixed(1)}%;background:var(--k-quota)"></i></div>
+          <div class="q-track"><i style="width:${Math.min(100, shown * 100).toFixed(1)}%;background:${qLeft ? qColor : 'var(--k-quota)'}"></i></div>
           <div class="q-track sub"><i style="width:${Math.min(100, (q.elapsed || 0) * 100).toFixed(1)}%;background:var(--fg-muted)"></i></div>
         </div>`;
-    }).join('');
+    };
+    // With the Gemini quota pinned, the model's own group is one muted line under it.
+    const qm = v.quotaModel;
+    const modelQuotaLine = qm && Array.isArray(qm.buckets) && qm.buckets.length
+      ? `<div class="form-hint" style="margin:2px 0 8px">${esc(tr('当前模型额度（' + qm.name + '）', 'Current model quota (' + qm.name + ')'))}：${qm.buckets.map((b) => {
+        const win = b.window === '5h' ? '5h' : b.window === 'weekly' ? '7d' : b.window;
+        const shown = qLeft ? Math.max(0, 1 - (b.used || 0)) : (b.used || 0);
+        return esc(win + ' ' + pct(shown, 0) + (qLeft ? tr(' 剩余', ' left') : tr(' 已用', ' used')));
+      }).join(' · ')}</div>`
+      : '';
+    const quotaRows = (v.quota || []).map((q, i) => quotaRow(q, i, v.quotaLabel)).join('') + modelQuotaLine;
 
     const acctLive = p.account || usageData?.account || heatmapData?.account;
     const aiCredits = acctLive?.aiCredits;
@@ -937,7 +954,7 @@
       <!-- Antigravity Quota & Projected Consumption Card -->
       <div class="sec-title">
         <span>${tr('Antigravity 额度与预计消耗', 'Antigravity Quota & Forecast')}</span>
-        <span class="sec-meta">${tr('已用 / 时间进度', 'Used / Elapsed')}</span>
+        <span class="sec-meta">${activeConfig(p).quota_number === 'left' ? tr('剩余 / 时间进度', 'Left / Elapsed') : tr('已用 / 时间进度', 'Used / Elapsed')}</span>
       </div>
       <div class="surface surface-pad">
         ${quotaRows || `<div class="form-hint">${tr('暂无额度数据', 'No quota data yet')}</div>`}
@@ -2094,6 +2111,8 @@
     }
     const langActive = panelSettings.querySelector('[data-lang].on');
     const rlActive = panelSettings.querySelector('[data-rl].on');
+    const qsrcActive = panelSettings.querySelector('[data-qsrc].on');
+    const qnumActive = panelSettings.querySelector('[data-qnum].on');
     const ctxActive = panelSettings.querySelector('[data-ctx].on');
     const ctxSel = $('cfg-ctx-win-custom');
     const ctxVal = ctxSel ? Number(ctxSel.value) || 0 : (ctxActive ? Number(ctxActive.dataset.ctx) || 0 : 0);
@@ -2105,7 +2124,10 @@
       ui_zh: $('cfg-zh').checked,
       panel_lang: langActive ? langActive.dataset.lang : 'zh',
       relaunch_mode: rlActive ? rlActive.dataset.rl : 'never',
+      quota_source: qsrcActive ? qsrcActive.dataset.qsrc : 'auto',
+      quota_number: qnumActive ? qnumActive.dataset.qnum : 'used',
       online_updates: $('cfg-online-upd').checked,
+      auto_update: $('cfg-auto-upd').checked,
       online_data_sync: $('cfg-data-sync').checked,
       context_limit_override: ctxVal,
       cache_ttl_sec: Math.max(30, Number($('cfg-ttl').value) || 300),
@@ -2114,8 +2136,25 @@
     };
   }
 
+  // Sub-line under "Update the plugin automatically" (following agy-zh-pack v2.0.35).
+  function autoUpdateSub(c, s) {
+    if (c.online_updates === false) return tr('要先打开「自动检查插件更新」', 'Turn on "Auto-check plugin updates" first');
+    if (!c.auto_update) return tr('有新版本时，自己点「更新」', 'Click "Update" yourself when there is a new version');
+    if (s && s.available && s.autoAt > 0) {
+      const v = esc(s.release?.latest || '');
+      return s.autoAt > Date.now()
+        ? tr(`v${v} 将在 ${mdHm(s.autoAt)} 后自动安装`, `v${v} installs automatically after ${mdHm(s.autoAt)}`)
+        : tr(`v${v} 很快会自动安装`, `v${v} installs automatically soon`);
+    }
+    return tr('新版本发布满 1 天后自动安装', 'Installs a new version 1 day after its release');
+  }
+
   function onSettingsChange() {
     const patch = readSettingsForm();
+    const autoSw = $('cfg-auto-upd');
+    if (autoSw) autoSw.disabled = !patch.online_updates;
+    const autoSub = $('auto-update-summary');
+    if (autoSub) autoSub.textContent = autoUpdateSub(patch, updateStatus);
     panelSettings.querySelector('.chip-cloud')?.classList.toggle('off', !patch.bar_enabled);
     const enBtn = $('btn-toggle-en');
     if (enBtn) enBtn.disabled = !patch.ui_zh || !(liveStatus?.debug ?? true);
@@ -2201,6 +2240,30 @@
           </label>
         </div>
         ${openTip === 'toolbar' ? `<div class="tip-drawer">${tr('在 Antigravity 2.38+ 右上角标题栏显示 Statusline 快捷图标，点击可一键展开或收起右侧面板。关闭后通过本地调试端口即时隐藏（无需重启或修改插件清单）；若未开启调试端口则默认保持显示。', 'Shows a quick-toggle Statusline icon in the Antigravity 2.38+ top-right titlebar. Turning it off hides the button immediately across all windows via the local debug port without modifying plugin manifests (stays shown if debug port is not connected).')}</div>` : ''}
+
+        <div class="item">
+          <div class="item-info">
+            <div class="item-title">${tr('额度来源', 'Quota source')} ${tipBtn('qsrc')}</div>
+            <div class="item-sub">${tr('状态栏和总览显示哪一组模型的额度', 'Which model group\'s quota the statusline and Overview show')}</div>
+          </div>
+          <div class="pill-seg">
+            ${[['auto', tr('跟随模型', 'Follow model')], ['gemini', 'Gemini']].map(([v, label]) =>
+              `<button type="button" data-qsrc="${v}" class="${(c.quota_source || 'auto') === v ? 'on' : ''}">${label}</button>`
+            ).join('')}
+          </div>
+        </div>
+        ${openTip === 'qsrc' ? `<div class="tip-drawer">${tr('「跟随模型」显示当前对话所用模型那一组的额度（默认）。选「Gemini」后始终显示 Gemini 那一组；当前模型是 Claude 或 GPT 时，状态栏额度前会标上「Gemini」，总览里另起一行显示当前模型那一组。没有 Gemini 额度数据时仍跟随模型。', 'Follow model shows the quota of the group the conversation\'s model belongs to (default). Gemini always shows the Gemini group; when the model is Claude or GPT, the statusline quota is labelled "Gemini" and Overview adds a line for the model\'s own group. Without Gemini quota data it still follows the model.')}</div>` : ''}
+        <div class="item">
+          <div class="item-info">
+            <div class="item-title">${tr('额度数字', 'Quota number')}</div>
+            <div class="item-sub">${tr('显示已用的比例，或剩下的比例；颜色仍按已用变化', 'Show the share used or the share left; colours still follow the share used')}</div>
+          </div>
+          <div class="pill-seg">
+            ${[['used', tr('已用', 'Used')], ['left', tr('剩余', 'Left')]].map(([v, label]) =>
+              `<button type="button" data-qnum="${v}" class="${(c.quota_number || 'used') === v ? 'on' : ''}">${label}</button>`
+            ).join('')}
+          </div>
+        </div>
       </div>
 
       <!-- Section 2: Language & Debug Launch -->
@@ -2292,6 +2355,18 @@
 
         <div class="item">
           <div class="item-info">
+            <div class="item-title">${tr('自动更新插件', 'Update the plugin automatically')} ${tipBtn('autoupd')}</div>
+            <div class="item-sub" id="auto-update-summary">${autoUpdateSub(c, updateStatus)}</div>
+          </div>
+          <label class="m3-sw">
+            <input id="cfg-auto-upd" type="checkbox" ${c.auto_update ? 'checked' : ''} ${c.online_updates !== false ? '' : 'disabled'} />
+            <span></span>
+          </label>
+        </div>
+        ${openTip === 'autoupd' ? `<div class="tip-drawer">${tr('默认关闭。打开后，新版本在 GitHub 发布满 1 天才会自动安装：某一版有问题时，这一天里可以撤下或发修正版，自动更新的人不会装到它。安装步骤和点「更新」一样（先核对 SHA256SUMS，备份后替换，出错自动回滚），装好后 sidecar 自动重启、状态栏重新加载几秒，不打断对话；之后在看得见的窗口底部提示一次。同一个版本 6 小时内最多自动尝试一次；版本信息超过 12 小时没检查成功时先不装。开发目录（含 .git）不会自动更新。', 'Off by default. When on, a new version installs automatically once it has been on GitHub for a day, so a bad release can be pulled or fixed before it reaches anyone. It installs exactly like "Update" (SHA256SUMS check, backup, replace, rollback on error); the sidecar restarts and the status bar reloads for a few seconds without interrupting conversations, then a one-time notice appears at the bottom of a visible window. The same version is tried at most once every 6 hours, and nothing installs while the version info is more than 12 hours old. Dev checkouts (.git) never update automatically.')}</div>` : ''}
+
+        <div class="item">
+          <div class="item-info">
             <div class="item-title">${tr('在线同步词典与价格表', 'Sync dictionary & prices online')}</div>
             <div class="item-sub" id="data-sync-summary">${tr('加载同步状态中…', 'Loading sync status…')}</div>
           </div>
@@ -2366,6 +2441,14 @@
         onSettingsChange();
       });
     });
+    for (const key of ['qsrc', 'qnum']) {
+      panelSettings.querySelectorAll(`[data-${key}]`).forEach((b) => {
+        b.addEventListener('click', () => {
+          panelSettings.querySelectorAll(`[data-${key}]`).forEach((x) => x.classList.toggle('on', x === b));
+          onSettingsChange();
+        });
+      });
+    }
     panelSettings.querySelectorAll('[data-rl]').forEach((b) => {
       b.addEventListener('click', () => {
         panelSettings.querySelectorAll('[data-rl]').forEach((x) => x.classList.toggle('on', x === b));
@@ -2513,7 +2596,7 @@
       : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 9v4m0 4h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>';
 
     const quickUpdBtn = s?.available && s?.canSelfUpdate
-      ? `<button type="button" class="pill-btn sm pri" id="btn-banner-upd" ${s.installing ? 'disabled' : ''}>${s.installing ? tr('更新中…', 'Updating…') : tr('更新 v', 'Update v') + esc(rel.latest)}</button>`
+      ? `<button type="button" class="pill-btn sm pri" id="btn-banner-upd" ${s.installing || s.restartPending ? 'disabled' : ''}>${s.installing ? tr('更新中…', 'Updating…') : tr('更新 v', 'Update v') + esc(rel.latest)}</button>`
       : '';
 
     let diagHtml = '';
@@ -2640,7 +2723,7 @@
 
     let btnsHtml = `<button type="button" id="btn-check-upd" class="pill-btn sm" ${s.checking || s.installing ? 'disabled' : ''}>${s.checking ? tr('检查中…', 'Checking…') : tr('检查', 'Check')}</button>`;
     if (s.available && s.canSelfUpdate) {
-      btnsHtml += `<button type="button" id="btn-install-upd" class="pill-btn sm pri" ${s.installing ? 'disabled' : ''}>${s.installing ? tr('更新中…', 'Updating…') : tr('更新', 'Update')}</button>`;
+      btnsHtml += `<button type="button" id="btn-install-upd" class="pill-btn sm pri" ${s.installing || s.restartPending ? 'disabled' : ''}>${s.installing ? tr('更新中…', 'Updating…') : tr('更新', 'Update')}</button>`;
     }
     pBtns.innerHTML = btnsHtml;
 
@@ -2650,7 +2733,13 @@
         downloading: tr('正在下载安装包…', 'Downloading package…'),
         verifying: tr('正在校验 SHA256SUMS…', 'Verifying SHA256SUMS…'),
         installing: tr('正在备份并替换插件文件…', 'Backing up and installing plugin files…'),
-        installed: tr(`已安装 v${esc(inst.version)}，sidecar 将自动重启生效`, `Installed v${esc(inst.version)}; sidecar will restart automatically`),
+        installed: inst.version === s.current
+          ? (inst.auto
+            ? tr(`已自动更新到 v${esc(inst.version)}（${mdHm(inst.at_ms)}）`, `Updated to v${esc(inst.version)} automatically (${mdHm(inst.at_ms)})`)
+            : tr(`已更新到 v${esc(inst.version)}（${mdHm(inst.at_ms)}）`, `Updated to v${esc(inst.version)} (${mdHm(inst.at_ms)})`))
+          : inst.auto
+            ? tr(`已自动安装 v${esc(inst.version)}，没有对话在运行时插件会自动重启生效`, `Installed v${esc(inst.version)} automatically; the plugin restarts once no conversation is running`)
+            : tr(`已安装 v${esc(inst.version)}，sidecar 将自动重启生效`, `Installed v${esc(inst.version)}; sidecar will restart automatically`),
         failed: tr(`更新失败：${esc(inst.error || '未知错误')}`, `Update failed: ${esc(inst.error || 'unknown error')}`),
       };
       pNotes.push(`<div class="${inst.status === 'failed' ? 'err' : 'ok'}">${map[inst.status] || esc(inst.status)}</div>`);
@@ -2685,6 +2774,8 @@
 
     $('btn-check-upd')?.addEventListener('click', onCheckUpdateClick);
     $('btn-install-upd')?.addEventListener('click', onInstallUpdateClick);
+    const autoSub = $('auto-update-summary');
+    if (autoSub) autoSub.textContent = autoUpdateSub({ online_updates: s.onlineUpdates, auto_update: s.autoUpdate }, s);
   }
 
   // ---------------------------------------------------------------- confirm modal & debug relaunch

@@ -557,6 +557,12 @@ pub struct Shared {
     pub running: usize,
     /// Conversations the side panel asked about, with the time of its last poll.
     pub panel: HashMap<String, Instant>,
+    /// One-time notice to show at the bottom of a visible window (after an automatic update);
+    /// cleared once a window showed it.
+    pub toast: Option<String>,
+    /// When a page last took the notice to try showing it, so only one page tries at a time (a
+    /// page that dies mid-try frees it after a few seconds).
+    pub toast_claim: Option<Instant>,
     pub wake: bool,
 }
 

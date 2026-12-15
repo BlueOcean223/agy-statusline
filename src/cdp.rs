@@ -102,6 +102,26 @@ fn destroy_season_expr() -> &'static str {
     "if (window.__agySeason) { try { window.__agySeason.destroy(); } catch (e) {} }"
 }
 
+/// Shows `text` at the bottom of the page for 6 seconds; evaluates to `false` (showing nothing)
+/// while the window is hidden, so the notice waits for a window someone can see.
+fn toast_expr(text: &str) -> String {
+    let t: String = text.chars().take(120).collect();
+    let arg = serde_json::to_string(&t).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "((text) => {{ if (document.hidden || !document.body) return false; \
+         const e = document.createElement('div'); e.setAttribute('data-agy-no-i18n', ''); \
+         e.style.cssText = 'position:fixed;left:50%;bottom:72px;transform:translateX(-50%);z-index:2147483646;padding:6px 14px;border-radius:8px;' + \
+         'font:13px/1.5 system-ui,-apple-system,\"Segoe UI\",\"Microsoft YaHei\",sans-serif;color:#fff;background:rgba(30,30,30,.86);pointer-events:none;transition:opacity .3s'; \
+         e.textContent = text; document.body.append(e); \
+         setTimeout(() => {{ e.style.opacity = '0'; setTimeout(() => e.remove(), 350); }}, 6000); return true; }})({arg})"
+    )
+}
+
+/// How long a page may hold the notice (see `Shared::toast_claim`) before another page tries.
+const TOAST_CLAIM_FOR: Duration = Duration::from_secs(10);
+/// How often one page tries again while its window is hidden.
+const TOAST_RETRY_EVERY: Duration = Duration::from_secs(5);
+
 fn devtools_port_file() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("AGY_DEVTOOLS_PORT_FILE") {
         return Some(PathBuf::from(p));
@@ -608,6 +628,8 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
     // Windows an Instant cannot predate boot, and that subtraction panics right after boot.
     let mut polled_at: Option<Instant> = None;
     let mut discarded_at = Instant::now();
+    let mut toast_id: Option<u64> = None;
+    let mut toast_tried: Option<Instant> = None;
     loop {
         if discarded_at.elapsed() >= DISCARD_CONSOLE_EVERY {
             discarded_at = Instant::now();
@@ -660,6 +682,19 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                     season_script = v["result"]["identifier"].as_str().map(str::to_string);
                     if let Some(old) = season_old_script.take() {
                         let _ = page.send("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": old }));
+                    }
+                }
+                if toast_id.is_some() && v["id"].as_u64() == toast_id {
+                    toast_id = None;
+                    let shown = v["result"]["result"]["value"] == true;
+                    if let Ok(mut s) = shared.0.lock() {
+                        s.toast_claim = None;
+                        if shown {
+                            s.toast = None;
+                        }
+                    }
+                    if shown {
+                        crate::updater::mark_auto_update_told();
                     }
                 }
                 if poll_id.is_some() && v["id"].as_u64() == poll_id {
@@ -790,6 +825,19 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
         if !is_remote && rev != pushed_rev && !payload.is_empty() {
             page.push(&payload)?;
             pushed_rev = rev;
+        }
+        if toast_id.is_none() && !is_remote && toast_tried.is_none_or(|t| t.elapsed() >= TOAST_RETRY_EVERY) {
+            let text = shared.0.lock().ok().and_then(|mut s| {
+                let free = s.toast_claim.is_none_or(|t| t.elapsed() >= TOAST_CLAIM_FOR);
+                let text = s.toast.clone().filter(|_| free)?;
+                s.toast_claim = Some(Instant::now());
+                Some(text)
+            });
+            if let Some(text) = text {
+                toast_tried = Some(Instant::now());
+                page.send("Runtime.evaluate", json!({ "expression": toast_expr(&text), "returnByValue": true }))?;
+                toast_id = Some(page.seq);
+            }
         }
     }
 }
@@ -976,5 +1024,16 @@ mod tests {
         let upd = configure_season_expr(&cfg);
         assert!(upd.contains("window.__agySeason.configure("));
         assert!(upd.contains(r#""intensity":"vivid""#));
+    }
+
+    #[test]
+    fn toast_expression_quotes_and_clips_the_text() {
+        let e = toast_expr("agy-statusline 已自动更新到 v0.5.9 \"'</div>");
+        assert!(e.contains(r#"("agy-statusline 已自动更新到 v0.5.9 \"'</div>")"#));
+        assert!(e.contains("document.hidden"), "hidden windows show nothing and report false");
+        assert!(e.contains("data-agy-no-i18n"), "the translator leaves the notice alone");
+        let long = toast_expr(&"x".repeat(500));
+        assert!(long.contains(&format!("\"{}\"", "x".repeat(120))));
+        assert!(!long.contains(&"x".repeat(121)));
     }
 }
