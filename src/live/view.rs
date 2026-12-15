@@ -9,7 +9,7 @@ use crate::config::{BarLook, BarSegments, Config, OnlinePrices};
 use crate::git::GitInfo;
 use crate::miss::{MissInfo, miss_scan};
 use crate::pricing::{Cost, Pricer};
-use crate::quota::group_of;
+use crate::quota::{QuotaKind, group_of};
 use serde::Serialize;
 use serde_json::Value;
 use std::cell::{OnceCell, RefCell};
@@ -135,6 +135,8 @@ impl<'a> ViewReq<'a> {
                 look: self.cfg.bar_look.clone(),
                 lang: self.cfg.effective_panel_lang().to_string(),
                 toolbar_shortcut: self.cfg.toolbar_shortcut,
+                quota_source: self.cfg.quota_source.clone(),
+                quota_number: self.cfg.quota_number.clone(),
             },
             error: self.eng.last_error.clone(),
         }
@@ -274,6 +276,7 @@ impl<'a> ViewReq<'a> {
         let last_call_key = last.map(|p| format!("{}:{}:{}", id, main.calls, p.call.at_ms));
         let last_miss = self.misses(id).last().cloned().flatten();
         let price = last.and_then(|p| self.pricer.rule(&p.call.model)).map(|r| r.display_name.clone());
+        let (quota, quota_label, quota_model) = self.quota_for(last.map(|p| p.call));
 
         let mut subs = Vec::new();
         if !is_sub {
@@ -302,17 +305,39 @@ impl<'a> ViewReq<'a> {
             last_call_key,
             last_call_miss: last_miss,
             price_name: price,
-            quota: self.quota_for(last.map(|p| p.call)),
+            quota,
+            quota_label,
+            quota_model,
             subs,
         }
     }
 
-    /// The quota windows of the group `call`'s model counts against.
-    fn quota_for(&self, call: Option<&LiveCall>) -> Vec<QuotaView> {
+    /// The quota windows to show for `call`: those of the group its model counts against, or the
+    /// Gemini group's when `quota_source` pins it (following `agy-zh-pack` v2.0.33, PR #10). When
+    /// the pinned group is not the model's, also returns the label to put in front ("Gemini") and
+    /// the model's own group, which the side panel shows in a line under the pinned one.
+    fn quota_for(&self, call: Option<&LiveCall>) -> (Vec<QuotaView>, Option<String>, Option<QuotaGroup>) {
         let groups = self.eng.quota["groups"].as_array().map(Vec::as_slice).unwrap_or_default();
-        match group_of(call.map(|c| &c.model), groups) {
-            Some(group) => quota_views(group, self.clock.now),
-            None => Vec::new(),
+        let own = group_of(call.map(|c| &c.model), groups);
+        let pinned = (self.cfg.quota_source == "gemini")
+            .then(|| {
+                groups
+                    .iter()
+                    .find(|g| QuotaKind::of_group(g["displayName"].as_str().unwrap_or("")) == QuotaKind::Gemini)
+            })
+            .flatten();
+        match (pinned, own) {
+            (Some(pin), Some(own)) if !std::ptr::eq(pin, own) => (
+                quota_views(pin, self.clock.now),
+                Some("Gemini".to_string()),
+                Some(QuotaGroup {
+                    name: own["displayName"].clone(),
+                    models: own["description"].clone(),
+                    buckets: quota_views(own, self.clock.now),
+                }),
+            ),
+            (Some(group), _) | (None, Some(group)) => (quota_views(group, self.clock.now), None, None),
+            (None, None) => (Vec::new(), None, None),
         }
     }
 }
@@ -377,6 +402,20 @@ pub struct BarOpts {
     pub lang: String,
     #[serde(skip_serializing_if = "is_true")]
     pub toolbar_shortcut: bool,
+    /// `auto` (default, omitted) | `gemini`.
+    #[serde(skip_serializing_if = "is_auto")]
+    pub quota_source: String,
+    /// `used` (default, omitted) | `left`.
+    #[serde(skip_serializing_if = "is_used")]
+    pub quota_number: String,
+}
+
+fn is_auto(s: &str) -> bool {
+    s.is_empty() || s == "auto"
+}
+
+fn is_used(s: &str) -> bool {
+    s.is_empty() || s == "used"
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -427,6 +466,12 @@ pub struct View {
     pub last_call_miss: Option<MissInfo>,
     pub price_name: Option<String>,
     pub quota: Vec<QuotaView>,
+    /// Put in front of the quota when it is not the model's own group (the pinned Gemini group).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_label: Option<String>,
+    /// The model's own quota group, when another group is pinned in its place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_model: Option<QuotaGroup>,
     pub subs: Vec<AgentLine>,
     pub git: Option<GitInfo>,
     pub workspace: Option<String>,

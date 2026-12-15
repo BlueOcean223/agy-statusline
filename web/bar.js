@@ -581,19 +581,31 @@
     return L('\n读数时间：' + hm + '（用过模型后约 5 分钟读一次，空闲时 1 小时一次）',
       '\nRead at ' + hm + ' (every ~5 min after model use, hourly when idle)');
   };
-  const quotaSegs = (qs, look) => (qs || []).map((q) => {
+  // Settings › quota number: "used" (default) or "left". The colour still follows the used share,
+  // so a nearly spent window turns red either way.
+  const quotaLeft = () => !!(data && data.opts && data.opts.quota_number === 'left');
+  const quotaSegs = (qs, look, label) => (qs || []).map((q, i) => {
     const key = q.used >= 0.9 ? 'crit' : q.used >= 0.7 ? 'warn' : 'quota';
-    const parts = [meter(q.used, look), pct(q.used), fmtReset(q.resetMs)];
+    const left = quotaLeft();
+    const shown = left ? Math.max(0, 1 - q.used) : q.used;
+    const parts = [meter(shown, look), pct(shown), fmtReset(q.resetMs)];
     if (q.window === 'weekly' && q.pace != null && Math.abs(q.pace) >= 0.01) {
-      parts.push(el('span', q.pace > 0 ? 'pace-hi' : 'pace-ok', (q.pace > 0 ? '↑' : '↓') + Math.round(Math.abs(q.pace) * 100) + '%'));
+      // Ahead of an even pace means used climbs faster, so remaining falls faster.
+      const arrow = (q.pace > 0) !== left ? '↑' : '↓';
+      parts.push(el('span', q.pace > 0 ? 'pace-hi' : 'pace-ok', arrow + Math.round(Math.abs(q.pace) * 100) + '%'));
     }
-    const label = q.window === '5h' ? '5h' : q.window === 'weekly' ? '7d' : q.window;
-    const tipText = (q.window === '5h' ? L('5 小时额度', '5h quota') : L('每周额度', 'Weekly quota')) +
-      L('已用 ', ' used: ') + (q.used * 100).toFixed(1) + '%' +
+    const win = q.window === '5h' ? '5h' : q.window === 'weekly' ? '7d' : q.window;
+    const tag = i === 0 && label ? label + ' ' + win : win;
+    const usedTxt = (q.used * 100).toFixed(1) + '%';
+    const amount = left
+      ? L('剩余 ' + (shown * 100).toFixed(1) + '%（已用 ' + usedTxt + '）', ' left: ' + (shown * 100).toFixed(1) + '% (' + usedTxt + ' used)')
+      : L('已用 ', ' used: ') + usedTxt;
+    const tipText = (label ? label + ' ' : '') +
+      (q.window === '5h' ? L('5 小时额度', '5h quota') : L('每周额度', 'Weekly quota')) + amount +
       (q.resetMs ? L('\n重置时间：', '\nResets at: ') + new Date(q.resetMs).toLocaleString() : '') +
       (q.pace != null ? L('\n相对匀速进度：', '\nPace vs even: ') + (q.pace > 0 ? '+' : '') + Math.round(q.pace * 100) + '%' : '') +
       bankedTipFor(q.bucketId) + quotaReadTip();
-    return seg(key, el('span', 'tag', label), parts, tipText);
+    return seg(key, el('span', 'tag', tag), parts, tipText);
   });
 
   // ---------------------------------------------------------------- subagent tree rows
@@ -702,6 +714,8 @@
     const primary = t.querySelector(':scope > span:not(.google-symbols)');
     return ((primary ? primary.textContent : t.textContent) || '').trim();
   };
+  // The quota to show when the payload has no view for this conversation: the group of the
+  // selected model, or the Gemini group when Settings pins it (labelled when it is not the model's).
   const homeQuota = (sel) => {
     const groups = (data && data.quotaGroups) || [];
     const s = String(sel || '').toLowerCase();
@@ -721,16 +735,19 @@
         }) || null;
       }
     }
+    const pinned = data && data.opts && data.opts.quota_source === 'gemini'
+      ? groups.find((g) => String(g.name || '').toLowerCase().includes('gemini')) : null;
+    if (pinned) return { qs: pinned.buckets, label: best && best !== pinned ? 'Gemini' : '' };
     const g = best || groups[0];
-    return g ? g.buckets : [];
+    return { qs: g ? g.buckets : [], label: '' };
   };
   // Current buckets for a cached view's quota: the group holding the same buckets, else the
   // group of the selected model (what the fallback shows).
-  const freshQuota = (qs, box) => {
+  const freshQuota = (qs, box, label) => {
     const ids = (qs || []).map((q) => q.bucketId).filter(Boolean);
     const groups = (data && data.quotaGroups) || [];
     const g = ids.length && groups.find((x) => ids.every((id) => (x.buckets || []).some((b) => b.bucketId === id)));
-    return g ? g.buckets : homeQuota(selectedModel(box));
+    return g ? { qs: g.buckets, label: label || '' } : homeQuota(selectedModel(box));
   };
 
   const build = (paneId, box, look, optsExtra) => {
@@ -751,7 +768,8 @@
       if (m && on('model')) items.push(seg('model', icon('model', look), [m]));
       items.push(git);
       if (v && v.main && on('running')) items.push(runSeg(v.main.running ? 'run' : 'idle'));
-      items.push(...quotaSegs(homeQuota(m).filter(quotaOn(sg)), look));
+      const hq = homeQuota(m);
+      items.push(...quotaSegs(hq.qs.filter(quotaOn(sg)), look, hq.label));
       if (on('today') && data.today) items.push(seg('cost', icon('cost', look), [dim(fmtUsd(data.today) + ' today')]));
       return [line(items)].filter(Boolean);
     }
@@ -766,8 +784,8 @@
       on('cost') || showToday ? costSeg(v, showToday ? data.today : null, data.todayCli || 0, on('cost'), look, data.priceSource) : null,
       !previewCompact && on('running') ? runSeg(cached ? 'unknown' : a.running ? 'run' : 'idle') : null,
     ];
-    const quota = cached ? freshQuota(v.quota, box) : v.quota;
-    const l2 = [...callSegs(a, sg, look), ...quotaSegs((quota || []).filter(quotaOn(sg)), look)];
+    const quota = cached ? freshQuota(v.quota, box, v.quotaLabel) : { qs: v.quota, label: v.quotaLabel };
+    const l2 = [...callSegs(a, sg, look), ...quotaSegs((quota.qs || []).filter(quotaOn(sg)), look, quota.label)];
     const lines = [line(l1), line(l2)];
 
     if (!previewCompact && on('subagents') && Array.isArray(v.subs) && v.subs.length) {
