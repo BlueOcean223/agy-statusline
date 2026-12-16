@@ -808,6 +808,16 @@ fn model_use_gen() -> u64 {
     USE_GEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Only numerical quota windows can be shown as percentages or sampled for history.
+fn quota_window(bucket: &Value) -> Option<(&str, f64)> {
+    if bucket["disabled"].as_bool() == Some(true) {
+        return None;
+    }
+    let window = bucket["window"].as_str()?;
+    let remaining = bucket["remainingFraction"].as_f64()?;
+    (!window.is_empty() && (0.0..=1.0).contains(&remaining)).then_some((window, remaining))
+}
+
 pub struct Engine {
     ls: LsClient,
     app_data: PathBuf,
@@ -1294,20 +1304,13 @@ impl Engine {
         for g in self.quota["groups"].as_array().into_iter().flatten() {
             let name = g["displayName"].as_str().unwrap_or("");
             for b in g["buckets"].as_array().into_iter().flatten() {
-                if b["disabled"].as_bool() == Some(true) {
-                    continue;
-                }
-                let window = b["window"].as_str().unwrap_or("");
-                let Some(rem) = b["remainingFraction"].as_f64() else { continue };
+                let Some((window, rem)) = quota_window(b) else { continue };
                 let reset_ms = b["resetTime"].as_str().and_then(parse_ts).unwrap_or(0);
-                if window.is_empty() || !(0.0..=1.0).contains(&rem) {
-                    continue;
-                }
                 out.push(QuotaBucketSample {
                     id: quota_group_id(name, window),
                     name: name.to_string(),
                     window: window.to_string(),
-                    used: (1.0 - rem).clamp(0.0, 1.0),
+                    used: 1.0 - rem,
                     reset_ms,
                 });
             }

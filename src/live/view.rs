@@ -576,8 +576,13 @@ fn gemini_quota(groups: &[Value]) -> Option<(Value, Vec<&Value>)> {
         let mut from = Vec::new();
         let mut buckets = Vec::new();
         for g in groups {
-            let bs: Vec<Value> =
-                g["buckets"].as_array().into_iter().flatten().filter(|b| keep(g, b)).cloned().collect();
+            let bs: Vec<Value> = g["buckets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|b| keep(g, b) && super::quota_window(b).is_some())
+                .cloned()
+                .collect();
             if !bs.is_empty() {
                 from.push(g);
                 buckets.extend(bs);
@@ -594,13 +599,11 @@ fn quota_views(group: &Value, now: i64) -> Vec<QuotaView> {
         .as_array()
         .map(|bs| {
             bs.iter()
-                .filter(|b| b["disabled"].as_bool() != Some(true))
-                .map(|b| {
+                .filter_map(|b| {
+                    let (window, remaining) = super::quota_window(b)?;
                     let bucket_id = b["bucketId"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-                    let window = b["window"].as_str().unwrap_or("").to_string();
-                    let remaining = b["remainingFraction"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0);
                     let reset_ms = b["resetTime"].as_str().and_then(parse_ts);
-                    let span_ms = match window.as_str() {
+                    let span_ms = match window {
                         "5h" => Some(5 * 3_600_000),
                         "weekly" => Some(7 * 86_400_000),
                         _ => None,
@@ -612,7 +615,7 @@ fn quota_views(group: &Value, now: i64) -> Vec<QuotaView> {
                     // Rounded so the pushed payload only changes when the shown numbers can.
                     let elapsed = elapsed.map(|e| (e * 1000.0).round() / 1000.0);
                     let pace = elapsed.map(|e| (((1.0 - remaining) - e) * 1000.0).round() / 1000.0);
-                    QuotaView { bucket_id, window, used: 1.0 - remaining, reset_ms, pace, elapsed }
+                    Some(QuotaView { bucket_id, window: window.into(), used: 1.0 - remaining, reset_ms, pace, elapsed })
                 })
                 .collect()
         })

@@ -508,6 +508,38 @@ mod tests {
     }
 
     #[test]
+    fn quota_views_and_samples_only_use_reported_fractions_including_zero_and_one() {
+        let (mut e, ids) = view_fixture();
+        e.quota["groups"][0]["buckets"] = json!([
+            { "window": "daily", "description": "Pay as you go" },
+            { "window": "weekly", "remainingFraction": 1 },
+            { "window": "5h", "remainingFraction": 0 },
+            { "window": "1h", "remainingFraction": null },
+            { "window": "2h", "remainingFraction": 0.4, "disabled": true },
+            { "window": "3h", "remainingFraction": 1.1 },
+        ]);
+        let panel = e.panel(&ids.root, &view_config(), None, clock());
+        let view = &panel.bar.views[&ids.root];
+        for windows in [&view.quota, &panel.bar.quota_groups[0].buckets] {
+            let shown: Vec<_> = windows.iter().map(|q| (q.window.as_str(), q.used)).collect();
+            assert_eq!(shown, [("5h", 1.0), ("weekly", 0.0)]);
+        }
+        let samples = e.quota_bucket_samples();
+        let saved: Vec<_> = samples.iter().filter(|q| q.name == "Gemini Models").map(|q| q.used).collect();
+        assert_eq!(saved, [0.0, 1.0]);
+
+        // No numeric Gemini windows: don't pin an empty group over the model's own valid quota.
+        e.quota["groups"][0]["buckets"] = json!([{ "bucketId": "gemini-5h", "window": "5h" }]);
+        let cfg = Config { quota_source: "gemini".into(), ..view_config() };
+        let panes = HashSet::from([ids.root.clone(), ids.running.clone()]);
+        let bar = e.build_payload(&panes, &cfg, None, clock());
+        assert!(bar.views[&ids.root].quota.is_empty());
+        let claude = &bar.views[&ids.running];
+        assert!(claude.quota_label.is_none());
+        assert!((claude.quota[0].used - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
     fn pinned_gemini_quota_replaces_the_models_group_and_keeps_it_aside() {
         let (e, ids) = view_fixture();
         let panes = HashSet::from([ids.root.clone(), ids.running.clone()]);
