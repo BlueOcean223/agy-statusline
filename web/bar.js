@@ -985,7 +985,8 @@ html[data-agy-hide-toolbar="1"] [data-testid="titlebar-extension-shortcut"][data
   // model menu does not move the bar. Checked at most once a second per bar.
   const STRIP_MAX_H = 40;
   const LIFT_MAX = 48;
-  const POPUP = '[role="menu"],[role="listbox"],[role="dialog"],[role="tooltip"],[data-radix-popper-content-wrapper]';
+  // The snow overlay's dismiss button appears on hover far above the input. It isn't a strip.
+  const SKIP_STRIP = '[role="menu"],[role="listbox"],[role="dialog"],[role="tooltip"],[data-radix-popper-content-wrapper],[data-testid="holiday-snow-overlay"]';
   // Only a positioned strip that is actually drawn counts: editor lines scrolled up out of view
   // (normal flow, clipped by a scrolling ancestor) and invisible elements do not.
   const floatsOut = (e, box) => {
@@ -1010,7 +1011,7 @@ html[data-agy-hide-toolbar="1"] [data-testid="titlebar-extension-shortcut"][data
         if (++n > 800) break;
         const r = e.getBoundingClientRect();
         if (r.width < 1 || r.height < 1 || r.height > STRIP_MAX_H || r.top >= top - 1) continue;
-        if (e.closest(POPUP) || !floatsOut(e, box)) continue;
+        if (e.closest(SKIP_STRIP) || !floatsOut(e, box)) continue;
         lift = Math.max(lift, top - r.top);
       }
     }
