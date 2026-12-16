@@ -48,6 +48,9 @@ pub struct AccountInfo {
     pub masked: String,
     /// Subscription tier name, e.g. `Google AI Ultra`.
     pub tier: String,
+    /// Used only to detect a change of plan, not as part of the user's history key.
+    #[serde(skip)]
+    pub tier_id: String,
     /// Available Google AI Credits from `GetUserStatus` (`userTier.availableCredits`), if reported.
     #[serde(rename = "aiCredits", default, skip_serializing_if = "Option::is_none")]
     pub ai_credits: Option<i64>,
@@ -111,12 +114,18 @@ pub fn account_from_user_status(v: &Value) -> Option<AccountInfo> {
     if email.is_empty() {
         return None;
     }
-    let tier = u["userTier"]["name"].as_str().unwrap_or("").chars().take(60).collect();
-    let (ai_credits, ai_credits_min) = parse_ai_credits(&u["userTier"]);
+    let plan = &u["userTier"];
+    let tier = ["name", "description"]
+        .into_iter()
+        .filter_map(|k| plan[k].as_str().map(str::trim))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    let (ai_credits, ai_credits_min) = parse_ai_credits(plan);
     Some(AccountInfo {
         key: fnv1a_hex(&email.to_lowercase()),
         masked: mask_email(email),
-        tier,
+        tier: tier.chars().take(60).collect(),
+        tier_id: plan["id"].as_str().unwrap_or_default().trim().to_string(),
         ai_credits,
         ai_credits_min,
     })

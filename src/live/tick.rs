@@ -127,17 +127,61 @@ pub(super) struct StatusPlan {
     app_data: PathBuf,
     summaries: bool,
     quota: bool,
-    user_status: bool,
+    /// On an account poll, carry the last reading (if any) so the unlocked fetch can compare it.
+    user_status: Option<Option<AccountInfo>>,
     disk: Option<BrainScanPlan>,
     annotations: Option<AnnotationsScanPlan>,
 }
 
 pub(super) struct StatusFetched {
     summaries: Option<Result<Value, String>>,
-    quota: Option<Result<Value, String>>,
-    user_status: Option<Option<Value>>,
+    quota: QuotaUpdate,
     disk: Option<BrainScanResult>,
     annotations: Option<AnnotationsScanResult>,
+}
+
+struct QuotaUpdate {
+    account: Option<Option<AccountInfo>>,
+    changed: bool,
+    reading: Option<Result<Value, String>>,
+}
+
+/// Compare only confirmed plans, as in Antigravity 2.41. A partial reply can still update credits
+/// but must neither trigger a refresh nor erase the baseline for the next complete reply.
+fn quota_changed(previous: AccountInfo, current: &mut AccountInfo) -> bool {
+    if previous.key != current.key {
+        return true;
+    }
+    if previous.tier_id.is_empty() || previous.tier.is_empty() {
+        return false;
+    }
+    if current.tier_id.is_empty() || current.tier.is_empty() {
+        current.tier_id = previous.tier_id;
+        current.tier = previous.tier;
+        return false;
+    }
+    previous.tier_id != current.tier_id || previous.tier != current.tier
+}
+
+impl QuotaUpdate {
+    /// Read status first. A switch supersedes even a scheduled quota poll: one fresh read this tick.
+    fn fetch(
+        user_status: Option<Option<AccountInfo>>,
+        due: bool,
+        mut call: impl FnMut(&str, &Value) -> Result<Value, String>,
+    ) -> Self {
+        let mut changed = false;
+        let account = user_status.map(|previous| {
+            let mut current = account_from_user_status(&call("GetUserStatus", &json!({})).ok()?)?;
+            changed = previous.is_some_and(|prev| quota_changed(prev, &mut current));
+            Some(current)
+        });
+        let reading = (due || changed).then(|| {
+            let body = if changed { json!({ "forceRefresh": true }) } else { json!({}) };
+            call("RetrieveUserQuotaSummary", &body)
+        });
+        Self { account, changed, reading }
+    }
 }
 
 impl StatusPlan {
@@ -145,8 +189,7 @@ impl StatusPlan {
         let ls = &self.ls;
         StatusFetched {
             summaries: self.summaries.then(|| ls.call("GetAllCascadeTrajectories", &json!({}))),
-            quota: self.quota.then(|| ls.call("RetrieveUserQuotaSummary", &json!({}))),
-            user_status: self.user_status.then(|| ls.call("GetUserStatus", &json!({})).ok()),
+            quota: QuotaUpdate::fetch(self.user_status, self.quota, |method, body| ls.call(method, body)),
             disk: self.disk.map(|plan| crate::transcript::scan_brain_plan(&self.app_data, plan)),
             annotations: self.annotations.map(|plan| crate::transcript::scan_annotations_plan(&self.app_data, plan)),
         }
@@ -390,7 +433,7 @@ impl Engine {
             app_data: self.app_data.clone(),
             summaries,
             quota,
-            user_status,
+            user_status: user_status.then(|| self.account.clone()),
             disk,
             annotations,
         }
@@ -419,10 +462,14 @@ impl Engine {
         if let QuotaDue::Reset(r) = due {
             self.quota_reset_asked = r;
         }
+        self.note_quota_ask(now);
+        true
+    }
+
+    fn note_quota_ask(&mut self, now: i64) {
         self.quota_ask_ms = now;
         self.quota_retry_ms = 0;
         self.quota_use_gen = model_use_gen();
-        true
     }
 
     /// After a successful read: if a bucket still shows a reset time already past (the server had
@@ -455,7 +502,31 @@ impl Engine {
             Some(Err(e)) => self.tick_errors.push(e),
             None => {}
         }
-        match f.quota {
+        self.apply_quota_update(f.quota);
+        if let Some(d) = f.disk {
+            self.apply_brain(d, now);
+        }
+        if let Some(a) = f.annotations {
+            self.apply_annotations(a, now);
+        }
+    }
+
+    fn apply_quota_update(&mut self, update: QuotaUpdate) {
+        if let Some(account) = update.account {
+            self.user_status_at = Some(Instant::now());
+            if account.is_some() {
+                self.account = account;
+            }
+        }
+        if update.changed {
+            // Never publish or record the previous account/plan's quota if the fresh read failed.
+            self.quota = Value::Null;
+            self.quota_at_ms = 0;
+            self.quota_retries = 0;
+            self.quota_reset_asked = 0;
+            self.note_quota_ask(now_ms());
+        }
+        match update.reading {
             Some(Ok(j)) => {
                 let retries = self.quota_retries;
                 self.apply_quota(j);
@@ -470,15 +541,6 @@ impl Engine {
                 self.tick_errors.push(e);
             }
             None => {}
-        }
-        if let Some(j) = f.user_status {
-            self.apply_user_status(j.as_ref());
-        }
-        if let Some(d) = f.disk {
-            self.apply_brain(d, now);
-        }
-        if let Some(a) = f.annotations {
-            self.apply_annotations(a, now);
         }
     }
 
@@ -940,25 +1002,84 @@ mod tests {
         ] }] })
     }
 
-    fn user_status(email: &str) -> Value {
-        json!({ "userStatus": { "email": email, "userTier": { "name": "Pro" } } })
+    fn status(email: &str, tier: Value) -> Value {
+        json!({ "userStatus": { "email": email, "userTier": tier } })
+    }
+
+    fn poll(e: &mut Engine, status: Value, due: bool, fresh: Result<Value, String>) -> Vec<Value> {
+        let mut requests = Vec::new();
+        let update = QuotaUpdate::fetch(Some(e.account.clone()), due, |method, body| match method {
+            "GetUserStatus" => Ok(status.clone()),
+            "RetrieveUserQuotaSummary" => {
+                requests.push(body.clone());
+                fresh.clone()
+            }
+            _ => unreachable!(),
+        });
+        e.apply_quota_update(update);
+        requests
     }
 
     #[test]
     fn an_account_switch_drops_the_previous_accounts_quota_and_reads_again() {
         let mut e = engine();
-        e.apply_user_status(Some(&user_status("a@example.com")));
-        e.apply_quota(quota_json(0.5, "2099-01-01T00:00:00Z"));
-        e.quota_ask_ms = now_ms();
-        // Same account again: nothing changes.
-        e.apply_user_status(Some(&user_status("A@example.com")));
-        assert!(e.quota_at_ms > 0);
+        let pro = json!({ "id": "pro", "name": "Pro" });
+        let initial = quota_json(0.5, "2099-01-01T00:00:00Z");
+        let first = poll(&mut e, status("a@example.com", pro.clone()), true, Ok(initial.clone()));
+        assert_eq!(first, [json!({})]);
+        assert!(poll(&mut e, status("A@example.com", pro.clone()), false, Err("unexpected".into())).is_empty());
+        assert_eq!(e.quota, initial);
         assert!(!e.plan_quota(now_ms()));
-        e.apply_user_status(Some(&user_status("b@example.com")));
-        assert_eq!(e.quota, Value::Null);
+        let switched = poll(&mut e, status("b@example.com", pro), false, Err("offline".into()));
+        assert_eq!(switched, [json!({ "forceRefresh": true })]);
         assert_eq!(e.quota_at_ms, 0);
         assert!(e.quota_bucket_samples().is_empty(), "nothing of a@ can be filed under b@");
-        assert!(e.plan_quota(now_ms()), "read b@'s quota at once");
+        assert!(e.plan_quota(e.quota_retry_ms));
+    }
+
+    #[test]
+    fn plan_changes_refresh_once_even_when_hidden_or_already_due() {
+        let mut e = engine();
+        e.windows_hidden = true;
+        let pro = status("a@example.com", json!({ "id": "pro", "name": "Pro" }));
+        let ultra = status("a@example.com", json!({ "id": "ultra", "name": "Ultra" }));
+        let reading = |used| Ok(quota_json(used, "2099-01-01T00:00:00Z"));
+        poll(&mut e, pro.clone(), true, reading(0.75));
+        let key = e.account.as_ref().unwrap().key.clone();
+        assert!(!e.plan_quota(now_ms()));
+        for (status, due, used) in [(ultra, false, 0.25), (pro, true, 0.75)] {
+            let requests = poll(&mut e, status, due, reading(used));
+            assert_eq!(requests, [json!({ "forceRefresh": true })]);
+            assert_eq!(e.account.as_ref().unwrap().key, key);
+            assert_eq!(e.quota_bucket_samples()[0].used, used);
+            assert!(!e.plan_quota(now_ms()));
+        }
+    }
+
+    #[test]
+    fn partial_status_and_credits_keep_the_last_confirmed_plan() {
+        let mut e = engine();
+        let same = |tier| status("a@example.com", tier);
+        let initial = quota_json(0.5, "2099-01-01T00:00:00Z");
+        let pro = same(json!({ "id": " pro ", "name": "  ", "description": " Pro " }));
+        poll(&mut e, pro, true, Ok(initial.clone()));
+        for status in [
+            same(json!({ "id": "pro", "name": "Pro", "availableCredits": [{ "creditAmount": 50 }] })),
+            same(json!({ "id": "ultra" })),
+            same(json!({ "name": "Ultra" })),
+            json!({ "userStatus": { "email": "a@example.com" } }),
+            json!({}),
+        ] {
+            assert!(poll(&mut e, status, false, Err("unexpected".into())).is_empty());
+            assert_eq!(e.account.as_ref().unwrap().tier, "Pro");
+            assert_eq!(e.quota, initial);
+        }
+        // A different id alone is enough, as is a new label for the same id.
+        for name in ["Pro", "Ultra"] {
+            let next = same(json!({ "id": "other", "name": name }));
+            let requests = poll(&mut e, next, false, Ok(quota_json(0.25, "2099-01-01T00:00:00Z")));
+            assert_eq!(requests, [json!({ "forceRefresh": true })]);
+        }
     }
 
     #[test]
