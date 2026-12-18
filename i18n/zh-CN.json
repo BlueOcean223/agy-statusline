@@ -4147,5 +4147,6 @@
   "Out of quota": "额度已用完",
   "Shared team agent": "共享的团队智能体",
   "Stream error": "数据流出错",
-  "Banked resets vault": "储备重置保险箱"
+  "Banked resets vault": "储备重置保险箱",
+  "Stuck: no recent progress": "卡住了：最近没有进展"
 }
