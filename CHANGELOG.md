@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [v0.5.11] - 2026-12-21
+
 ### 新增 (Added)
 - **用 Antigravity 自带的官方中文包补译（`Settings → 补充官方译文`，默认打开；参考 `agy-zh-pack` v2.0.38）**：Antigravity 2.42.0 起，主窗口同源的 `/i18n/en.json` 和 `/i18n/zh-CN.json` 是官方文字包（Google 的服务器开关还没打开，所以界面仍是英文）。打开「中文界面」后，sidecar 连上主窗口时从本机的 Antigravity 读取这两个文件，按前端版本（`main.js?v=`）缓存在 `plugin_data/agy-statusline/official-i18n.json`，Antigravity 升级后自动重新读取；读不到（2.42.0 以前的版本）10 分钟后再试。新增 `src/official_i18n.rs`，移植上游 `lib/official-i18n.mjs` 的配对规则：普通文字进词典，`$占位符$`、`{参数}`、ICU 复数和选择转成带命名分组的正则，每条带一个索引词；同一句英文官方有两种译法的、带 Artifact / Turbo / Coordinator / Swarm 的、当年删掉的歧义词和图标名、只有一个单词又没有数字和标点的太泛句式都不用；官方的“您”统一成“你”。用合成文字包和上游的实现逐条对比过，结果一致。合并顺序和上游一样：我们的词典和规则（内置或在线）优先，官方的排在最后；只用于主窗口，Swarm 面板不带。翻译器升到 v16：官方规则按文字里出现的单词找，只用于 400 字以内的文字；用到官方规则的文字在智能体写的内容里（运行状态行、任务标题、子代理步骤等）不翻，精确词条照翻。官方译文只在本机使用，不上传、不随插件分发。关掉开关或关掉中文界面后立即恢复只用我们的词典。
 
@@ -202,7 +204,8 @@
 - 统一由实时引擎驱动右侧辅助面板，移除旧版 transcript 桥接代码。
 - 修复 Antigravity 重启后查找未加载对话、按模型列表匹配首页额度组、跟随系统明暗主题、`language_server` 断开后自动退出以及面板轮询同步等问题。
 
-[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.10...HEAD
+[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.11...HEAD
+[v0.5.11]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.10...v0.5.11
 [v0.5.10]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.9...v0.5.10
 [v0.5.9]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.8...v0.5.9
 [v0.5.8]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.7...v0.5.8
