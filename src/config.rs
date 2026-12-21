@@ -355,6 +355,9 @@ pub struct Config {
     pub season: SeasonTheme,
     /// Translate Antigravity's UI to Chinese (i18n/, from agy-zh-pack).
     pub ui_zh: bool,
+    /// With `ui_zh`, fill in text our dictionary lacks from the Chinese pack Antigravity 2.42.0+
+    /// ships (read from this computer's Antigravity only), following `agy-zh-pack` v2.0.38.
+    pub official_i18n: bool,
     /// Language for the statusline tooltips and side panel: `zh` | `en` | `auto` (follows `ui_zh`).
     pub panel_lang: String,
     /// Behavior when Antigravity was launched without `--remote-debugging-port`: never | ask | auto.
@@ -426,6 +429,7 @@ impl Default for Config {
             bar_look: BarLook::default(),
             season: SeasonTheme::default(),
             ui_zh: false,
+            official_i18n: true,
             panel_lang: "zh".into(),
             relaunch_mode: "never".into(),
             online_updates: true,
@@ -451,6 +455,7 @@ pub struct ConfigPatch {
     pub bar_look: Option<BarLook>,
     pub season: Option<SeasonTheme>,
     pub ui_zh: Option<bool>,
+    pub official_i18n: Option<bool>,
     pub panel_lang: Option<String>,
     pub relaunch_mode: Option<String>,
     pub online_updates: Option<bool>,
@@ -1039,6 +1044,9 @@ pub fn apply_config_patch(plugin_data: &Path, patch: ConfigPatch) -> Config {
     if let Some(v) = patch.ui_zh {
         cfg.ui_zh = v;
     }
+    if let Some(v) = patch.official_i18n {
+        cfg.official_i18n = v;
+    }
     if let Some(v) = patch.panel_lang {
         cfg.panel_lang = sanitize_panel_lang(&v);
     }
@@ -1240,6 +1248,11 @@ mod tests {
         cfg.ui_zh = true;
         assert_eq!(cfg.effective_panel_lang(), "zh");
         assert!(cfg.toolbar_shortcut);
+        // Official Chinese pack fallback is on by default (agy-zh-pack v2.0.38), and an older
+        // config.toml without the key keeps it on.
+        assert!(cfg.official_i18n);
+        let old: Config = toml::from_str("ui_zh = true").unwrap();
+        assert!(old.official_i18n);
     }
 
     #[test]

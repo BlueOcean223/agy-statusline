@@ -2122,6 +2122,7 @@
       toolbar_shortcut: $('cfg-toolbar-shortcut').checked,
       bar_segments: seg,
       ui_zh: $('cfg-zh').checked,
+      official_i18n: $('cfg-official') ? $('cfg-official').checked : true,
       panel_lang: langActive ? langActive.dataset.lang : 'zh',
       relaunch_mode: rlActive ? rlActive.dataset.rl : 'never',
       quota_source: qsrcActive ? qsrcActive.dataset.qsrc : 'auto',
@@ -2134,6 +2135,16 @@
       costly_call_usd: Math.max(0, Number($('cfg-costly').value) || 0),
       include_subagents: $('cfg-sub').checked,
     };
+  }
+
+  // Sub-line under "Fill in with official translations" (following agy-zh-pack v2.0.38).
+  function officialSub(c, st) {
+    if (!c.ui_zh) return tr('要先打开「中文界面」', 'Turn on Chinese UI first');
+    if (c.official_i18n === false) return tr('只用我们的词典', 'Uses our dictionary only');
+    const of = st && st.official;
+    if (of && of.n) return tr(`用 Antigravity 自带的中文包补了 ${of.n} 条、${of.r} 种句式`, `${of.n} entries and ${of.r} patterns from the Chinese pack bundled with Antigravity`);
+    if (of && of.err) return tr('这个版本的 Antigravity 没有官方中文包（2.42.0 起才有）', 'This Antigravity has no official Chinese pack (2.42.0 and later)');
+    return tr('连上主窗口后读取', 'Loads after the main window is connected');
   }
 
   // Sub-line under "Update the plugin automatically" (following agy-zh-pack v2.0.35).
@@ -2158,6 +2169,10 @@
     panelSettings.querySelector('.chip-cloud')?.classList.toggle('off', !patch.bar_enabled);
     const enBtn = $('btn-toggle-en');
     if (enBtn) enBtn.disabled = !patch.ui_zh || !(liveStatus?.debug ?? true);
+    const offSw = $('cfg-official');
+    if (offSw) offSw.disabled = !patch.ui_zh;
+    const offSub = $('official-sub');
+    if (offSub) offSub.textContent = officialSub(patch, liveStatus);
     scheduleSave(patch);
   }
 
@@ -2293,6 +2308,18 @@
           </label>
         </div>
         ${openTip === 'zh' ? `<div class="tip-drawer">${tr('将 Antigravity 主界面与 Swarm 面板文案实时译为中文，词典来源于 agy-zh-pack。打开或关闭均立刻生效，无需刷新窗口。', 'Translates Antigravity UI and Swarm panes into Simplified Chinese in real time using the agy-zh-pack dictionary. Takes effect immediately without reload.')}</div>` : ''}
+
+        <div class="item">
+          <div class="item-info">
+            <div class="item-title">${tr('补充官方译文', 'Fill in with official translations')} ${tipBtn('official')}</div>
+            <div class="item-sub" id="official-sub">${officialSub(c, liveStatus)}</div>
+          </div>
+          <label class="m3-sw">
+            <input id="cfg-official" type="checkbox" ${c.official_i18n !== false ? 'checked' : ''} ${c.ui_zh ? '' : 'disabled'} />
+            <span></span>
+          </label>
+        </div>
+        ${openTip === 'official' ? `<div class="tip-drawer">${tr('Antigravity 2.42.0 起自带官方中文包（Google 的服务器开关还没打开，所以界面仍是英文）。我们词典没有的文字，用这个中文包补上；我们词典里有的照旧用我们的，功能名保留英文、单独出现的歧义词不翻，官方的“您”统一成“你”。中文包只从你电脑上的 Antigravity 读取，存在插件数据目录的 official-i18n.json，不上传、不分发；Antigravity 升级后自动重新读取。智能体写的内容（运行状态行、任务标题等）不套官方句式。只用于主窗口，Swarm 面板不用。', 'Antigravity 2.42.0 and later ship an official Chinese pack (Google has not switched it on, so the UI stays English). Text our dictionary does not cover is filled in from it; our dictionary always comes first, feature names stay English, and ambiguous single words stay untranslated. The pack is read only from Antigravity on this computer and cached in official-i18n.json in the plugin data folder; it is never uploaded or shared, and it is read again after Antigravity updates. Agent-written text (status line, task titles) is not changed by its patterns. Main windows only, not the Swarm panel.')}</div>` : ''}
 
         <div class="item">
           <div class="item-info">
@@ -2910,6 +2937,13 @@
         const zhOn = $('cfg-zh') ? $('cfg-zh').checked : !!j.uiZh;
         enBtn.disabled = !zhOn || !j.debug;
         enBtn.textContent = j.zhPaused ? tr('切回中文', 'Resume ZH') : tr('临时英文', 'Pause ZH');
+      }
+      const offSub = $('official-sub');
+      if (offSub) {
+        offSub.textContent = officialSub({
+          ui_zh: $('cfg-zh') ? $('cfg-zh').checked : !!j.uiZh,
+          official_i18n: $('cfg-official') ? $('cfg-official').checked : j.official?.on !== false,
+        }, j);
       }
       renderHealthBanner();
       renderMacLauncher();

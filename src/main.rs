@@ -11,6 +11,7 @@ mod http;
 mod live;
 mod ls;
 mod miss;
+mod official_i18n;
 mod pricing;
 mod prompt_dialog;
 mod quota;

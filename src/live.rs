@@ -547,6 +547,11 @@ pub struct Shared {
     pub ui_zh_pause_rev: u64,
     pub ui_zh_pause_origin: Option<String>,
     pub ui_zh_pause_quiet: bool,
+    /// Mirrors `config.official_i18n`: main windows also get the official Chinese pack.
+    pub official_on: bool,
+    /// The official Chinese pack (see `official_i18n`), replaced when `official_rev` increments.
+    pub official: Option<std::sync::Arc<crate::official_i18n::Official>>,
+    pub official_rev: u64,
     /// Optional online i18n dictionary/rules (merged with bundled), pushed when `i18n_rev` increments.
     pub i18n_dict: Option<String>,
     pub i18n_rules: Option<String>,
@@ -1641,9 +1646,11 @@ pub fn run(shared: SharedRef) {
                 }
                 let running = eng.summaries.values().filter(|s| s.active()).count();
                 let ui_zh = cfg.ui_zh;
+                let official_on = cfg.official_i18n;
                 let season = cfg.season.clone();
                 set_status(&shared, |s| {
                     s.ui_zh = ui_zh;
+                    s.official_on = official_on;
                     s.season = season;
                     s.running = running;
                 });
