@@ -627,6 +627,11 @@ pub fn default_model_rules() -> Vec<ModelRule> {
             "gemini-4-hydrogen",
             vec![],
         ),
+        // Gemini Helium (agy, 2026-12-20; agy-zh-pack v2.0.37): AI Studio's standard tier is
+        // 1.50 / 0.075 / 7.50, as Hydrogen. Matches the config name `gemini-helium-xhigh`, the API
+        // name `gemini-4-helium` and the subagents' `gemini-helium-tiered-xhigh` (not on the
+        // pricing page, estimated at the standard price).
+        rule("helium", "Gemini Helium", "Helium", 1_000_000, 1.50, 0.075, 0.0, 7.50, "gemini-helium", vec![]),
         rule(
             "orchestrator",
             "Gemini 4 Carbon",
@@ -1094,6 +1099,20 @@ mod tests {
         let (b, a) = (carbon.rates_at(before, after), carbon.rates_at(after, after));
         assert_eq!((b.input, b.cache_read, b.output), (2.0, 0.10, 10.0));
         assert_eq!((a.input, a.cache_read, a.output), (4.0, 0.20, 20.0));
+    }
+
+    #[test]
+    fn gemini_helium_has_a_built_in_price_under_every_name() {
+        let pricer = crate::pricing::Pricer::from_rules(default_model_rules(), 0);
+        for (raw, display) in [
+            ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+            ("gemini-4-helium", ""),
+            ("gemini-helium-tiered-xhigh", ""),
+        ] {
+            let (rule, rates) = pricer.rates(&crate::call::ModelId::new(raw, display), 0).unwrap();
+            assert_eq!(rule.short_name, "Helium", "{raw}");
+            assert_eq!(rates, crate::pricing::Rates::new(1.50, 0.075, 0.0, 7.50), "{raw}");
+        }
     }
 
     #[test]

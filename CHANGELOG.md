@@ -10,6 +10,8 @@
 ### 改进 (Improved)
 - **同步 Antigravity 2.42.0 中文词条（参考 `agy-zh-pack` 4a8679e）**：内置词典补上 41 条新文字（侧边栏 Recents、新建和筛选工作区、工作区信任、Gemini Helium 介绍卡片与模型菜单说明、新建 / 远程智能体、额度用完和服务器繁忙提示等；上游另外 3 条本仓库已有），并按上游改正误译：嵌入卡片上的 `Open Source Code` 是“打开源代码”，不是“开源代码”。`i18n/zh-CN.json` 共 4,191 条。在线同步本来就会取到这些词条，这次补齐的是离线时使用的内置副本。
 
+- **内置 Gemini Helium 单价（参考 `agy-zh-pack` v2.0.37）**：新增 `helium` 规则，按 AI Studio 价格页的标准档 1.50 / 0.075 / 7.50 美元每百万 token（与 Hydrogen 同价）计算，配置名 `gemini-helium-xhigh`、接口名 `gemini-4-helium`、子代理用的 `gemini-helium-tiered-xhigh`（价格页没有，按标准价估）都认。原先离线时落到通用 `gemini` 规则，输出按 10 美元算，偏高；在线价格表的 `gemini-helium` 照样覆盖内置价。已有的 `config.toml` 会在启动时自动补上这条规则。
+
 ### 修复 (Fixed)
 - **额度分组认得不带“4”的 Gemini 模型名**：2026-12-20 起 Antigravity 的界面名去掉了代号“4”（`Gemini Neon (XHigh)`，原来是 `Gemini 4 Neon (XHigh)`），`src/quota.rs` 的 `group_of` 按模型名在额度分组的说明里找时对不上，退回到第一个 Gemini 分组；Gemini 分成几组时会显示错组的额度。现在比较前去掉 “Gemini” 后面的代号 “4”（“Gemini 3.8 Flash” 这类带版本号的名字不动），新旧两种名字、新旧两种分组说明都能对上；状态栏 `web/bar.js` 没有对话数据时按所选模型找分组，也用同一规则。
 

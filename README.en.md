@@ -134,7 +134,7 @@ Every segment includes a custom hover tooltip (unaffected by live redraws) and c
 
 ## Pricing, Privacy & Network
 
-- **Cost Estimates**: Calculated as `tokens × public API list prices` for reference only — subscriptions bill against quota, not per token. Built-in rules support Claude 5-minute cache writes and scheduled price tiers (Gemini 4 Carbon/Argon on `2026-12-01` and 3.8 Flash on `2027-01-01`), and can be customized under `[[models]]` in `config.toml`.
+- **Cost Estimates**: Calculated as `tokens × public API list prices` for reference only — subscriptions bill against quota, not per token. Built-in rules cover Gemini 4 and Gemini Helium, support Claude 5-minute cache writes and scheduled price tiers (Gemini 4 Carbon/Argon on `2026-12-01` and 3.8 Flash on `2027-01-01`), and can be customized under `[[models]]` in `config.toml`.
 - **Privacy & Storage Safety**: Only settings, numeric usage aggregates, CLI day index, and quota samples are stored under `plugin_data/agy-statusline/`. Conversation contents and raw emails are never persisted (accounts are keyed by masked email + FNV-1a hash; compaction summaries are read on-demand from local `transcript_full.jsonl` behind UI token auth). All state files use atomic writes and automatically back up unparseable files as `.bad-*` instead of overwriting them.
 - **Network Access**: Strictly read-only, proxy-aware (env vars, macOS `scutil --proxy`, Windows registry proxy), and toggleable in **Settings → Update Center**:
   1. Checking/downloading releases and `SHA256SUMS` from this repository's GitHub Releases (installs on click by default, or a day after release with "Update the plugin automatically" on; refuses to overwrite `.git` dev checkouts);

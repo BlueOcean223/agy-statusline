@@ -134,7 +134,7 @@ Antigravity 2.33.0 起，需要带 `--remote-debugging-port=0` 启动参数才�
 
 ## 费用口径、隐私与网络
 
-- **折算费用**：`费用 = token × 公开 API 标准价`，仅用于参考，不代表订阅实际扣费。内置单价覆盖 Gemini 4（含 Carbon/Argon `2026-12-01` 与 3.8 Flash `2027-01-01` 分时调价）、Claude Opus/Sonnet/Haiku（含 5 分钟缓存写入）及常见第三方模型，可在 `config.toml` 的 `[[models]]` 中自定义。
+- **折算费用**：`费用 = token × 公开 API 标准价`，仅用于参考，不代表订阅实际扣费。内置单价覆盖 Gemini 4 与 Gemini Helium（含 Carbon/Argon `2026-12-01` 与 3.8 Flash `2027-01-01` 分时调价）、Claude Opus/Sonnet/Haiku（含 5 分钟缓存写入）及常见第三方模型，可在 `config.toml` 的 `[[models]]` 中自定义。
 - **本地隐私与数据安全**：仅在 `plugin_data/agy-statusline/` 写入配置、数值汇总、CLI 索引与额度采样，不持久化对话正文或完整邮箱（账号仅存打码邮箱与哈希键）；压缩摘要按需只读本机 `transcript_full.jsonl` 并受面板令牌校验保护；所有落盘文件采用原子写入并在解析失败时自动备份为 `.bad-*`，避免历史数据被意外覆盖。
 - **联网行为**：默认仅两类只读下载（均可在 `Settings → 更新中心` 关闭，自动适配环境变量与 macOS/Windows 系统代理）：
   1. 检查/下载本仓库 GitHub Releases 安装包与 `SHA256SUMS`（默认仅在手动点击更新后安装；打开「自动更新插件」后，新版本发布满 1 天自动安装；开发仓库含 `.git` 时禁止覆盖）；
