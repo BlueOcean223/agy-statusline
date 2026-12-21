@@ -318,6 +318,13 @@ fn handle_client(stream: TcpStream, ui_token: String) {
                             "debug": !s.pages.is_empty(),
                             "uiZh": s.ui_zh,
                             "zhPaused": s.ui_zh_paused,
+                            "official": {
+                                "on": s.official_on,
+                                "v": s.official.as_ref().map(|o| o.v.clone()).unwrap_or_default(),
+                                "n": s.official.as_ref().map_or(0, |o| o.stats.plain),
+                                "r": s.official.as_ref().map_or(0, |o| o.stats.rules),
+                                "err": crate::official_i18n::last_error(),
+                            },
                             "relaunch": relaunch::status_json(&plugin_data),
                         })
                     });
@@ -407,6 +414,7 @@ fn handle_client(stream: TcpStream, ui_token: String) {
             if let Some(shared) = LIVE.get() {
                 if let Ok(mut s) = shared.0.lock() {
                     s.season = cfg.season.clone();
+                    s.official_on = cfg.official_i18n;
                     if cfg.ui_zh != prev_ui_zh {
                         s.ui_zh_paused = false;
                         s.ui_zh_pause_rev += 1;
@@ -485,6 +493,8 @@ fn start_live(panel_port: u16) {
     if let Ok(mut s) = shared.0.lock() {
         s.panel_port = panel_port;
         s.ui_zh = init_cfg.ui_zh;
+        s.official_on = init_cfg.official_i18n;
+        s.official = crate::official_i18n::init(&plugin_data);
         s.season = init_cfg.season;
     }
     let _ = LIVE.set(shared.clone());

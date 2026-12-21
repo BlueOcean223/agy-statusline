@@ -16,6 +16,7 @@
 use crate::config::SeasonTheme;
 use crate::http;
 use crate::live::{SharedRef, wake};
+use crate::official_i18n::Official;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
@@ -27,8 +28,9 @@ use tungstenite::{Message, WebSocket};
 
 const BAR_JS: &str = include_str!("../web/bar.js");
 const SEASON_JS: &str = include_str!("../web/season.js");
-// Chinese UI from agy-zh-pack (MIT, see i18n/LICENSE): translator v15 with detached-node guard,
-// scoped context overrides, sentence fallback, temporary English toggle, and per-frame options.
+// Chinese UI from agy-zh-pack (MIT, see i18n/LICENSE): translator v16 with detached-node guard,
+// scoped context overrides, sentence fallback, temporary English toggle, per-frame options, and
+// indexed rules from Antigravity's own Chinese pack (main windows only, see `official_i18n`).
 const I18N_TRANSLATOR: &str = include_str!("../i18n/translator.js");
 const I18N_DICT: &str = include_str!("../i18n/zh-CN.json");
 const I18N_RULES: &str = include_str!("../i18n/zh-CN.rules.json");
@@ -74,6 +76,30 @@ fn i18n_source(dict: Option<&str>, rules: Option<&str>, opts: &str) -> String {
     let d = dict.unwrap_or(I18N_DICT);
     let r = rules.unwrap_or(I18N_RULES);
     format!("try {{ ({I18N_TRANSLATOR})({d}, {r}, {opts}); }} catch (e) {{ console.warn('agy i18n', e); }}")
+}
+
+/// The main-window translator source: ours (bundled or online), plus the official Chinese pack
+/// after it when one is loaded and turned on. Swarm frames never get the official pack.
+fn main_i18n_source(dict: Option<&str>, rules: Option<&str>, official: Option<&Official>) -> String {
+    if let Some(off) = official {
+        match crate::official_i18n::merge(dict.unwrap_or(I18N_DICT), rules.unwrap_or(I18N_RULES), off) {
+            Ok((d, r)) => return i18n_source(Some(&d), Some(&r), MAIN_I18N_OPTS),
+            Err(e) => eprintln!("[agy-statusline] official zh-CN pack not merged: {e}"),
+        }
+    }
+    i18n_source(dict, rules, MAIN_I18N_OPTS)
+}
+
+/// A page's claim on reading the official packs (see `official_i18n::try_claim`), given back
+/// when the page goes away before it answers.
+struct OfficialClaim(bool);
+
+impl Drop for OfficialClaim {
+    fn drop(&mut self) {
+        if self.0 {
+            crate::official_i18n::release();
+        }
+    }
 }
 
 fn disable_i18n_expr() -> &'static str {
@@ -581,7 +607,7 @@ fn pane_ids(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect()
 }
 
-/// Handles `window.__agyZhAsk(...)` calls from translator v15 (e.g. Ctrl+Alt+E temporary English toggle).
+/// Handles `window.__agyZhAsk(...)` calls from translator v16 (e.g. Ctrl+Alt+E temporary English toggle).
 fn handle_ask_binding(origin_id: &str, payload: &str, shared: &SharedRef) {
     let Ok(v) = serde_json::from_str::<Value>(payload) else { return };
     if v["t"].as_str() == Some("english") {
@@ -616,10 +642,17 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
     let mut poll_id: Option<u64> = None;
     let mut zh_applied: Option<bool> = None;
     let mut zh_rev = u64::MAX;
+    // `official_rev` of the official pack in the injected translator (`None`: without it).
+    let mut zh_off: Option<u64> = None;
     let mut zh_pause_rev = 0u64;
     let mut zh_add_id: Option<u64> = None;
     let mut zh_script: Option<String> = None;
     let mut zh_old_script: Option<String> = None;
+    // Reading the official packs: once per connection, after the first poll that shows a local
+    // window (an SSH window's packs are the same front end's).
+    let mut off_id: Option<u64> = None;
+    let mut off_checked = false;
+    let mut off_claim = OfficialClaim(false);
     let mut season_applied: Option<SeasonTheme> = None;
     let mut season_add_id: Option<u64> = None;
     let mut season_script: Option<String> = None;
@@ -684,6 +717,21 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                         let _ = page.send("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": old }));
                     }
                 }
+                if off_id.is_some() && v["id"].as_u64() == off_id {
+                    off_id = None;
+                    off_claim.0 = false;
+                    match crate::official_i18n::finish(&v["result"]["result"]["value"]) {
+                        Ok(Some(o)) => {
+                            off_checked = true;
+                            if let Ok(mut s) = shared.0.lock() {
+                                s.official = Some(Arc::new(o));
+                                s.official_rev += 1;
+                            }
+                        }
+                        Ok(None) => off_checked = true,
+                        Err(_) => {}
+                    }
+                }
                 if toast_id.is_some() && v["id"].as_u64() == toast_id {
                     toast_id = None;
                     let shown = v["result"]["result"]["value"] == true;
@@ -724,6 +772,28 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                         if r["hasData"] != true {
                             pushed_rev = 0;
                         }
+                        let (want_off, have) = shared
+                            .0
+                            .lock()
+                            .map(|s| (s.ui_zh && s.official_on, s.official.as_ref().map(|o| o.v.clone())))
+                            .unwrap_or((false, None));
+                        if want_off
+                            && r.is_object()
+                            && !off_checked
+                            && off_id.is_none()
+                            && crate::official_i18n::try_claim()
+                        {
+                            off_claim.0 = true;
+                            page.send(
+                                "Runtime.evaluate",
+                                json!({
+                                    "expression": crate::official_i18n::catalog_expr(have.as_deref()),
+                                    "awaitPromise": true,
+                                    "returnByValue": true
+                                }),
+                            )?;
+                            off_id = Some(page.seq);
+                        }
                     }
                 }
             }
@@ -739,6 +809,8 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
             payload,
             want_zh,
             i18n_rev,
+            want_off,
+            official,
             i18n_dict,
             i18n_rules,
             pause_rev,
@@ -748,12 +820,15 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
             want_season,
         ) = match shared.0.lock() {
             Ok(s) => {
-                let need_zh_src = s.ui_zh && (zh_applied != Some(true) || zh_rev != s.i18n_rev);
+                let want_off = if s.official_on { s.official.as_ref().map(|_| s.official_rev) } else { None };
+                let need_zh_src = s.ui_zh && (zh_applied != Some(true) || zh_rev != s.i18n_rev || zh_off != want_off);
                 (
                     s.rev,
                     if s.rev != pushed_rev { s.payload.clone() } else { String::new() },
                     s.ui_zh,
                     s.i18n_rev,
+                    want_off,
+                    if need_zh_src && want_off.is_some() { s.official.clone() } else { None },
                     if need_zh_src { s.i18n_dict.clone() } else { None },
                     if need_zh_src { s.i18n_rules.clone() } else { None },
                     s.ui_zh_pause_rev,
@@ -765,9 +840,12 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
             }
             Err(_) => return Err("state poisoned".into()),
         };
-        if zh_add_id.is_none() && (zh_applied != Some(want_zh) || (want_zh && zh_rev != i18n_rev)) {
+        if zh_add_id.is_none()
+            && (zh_applied != Some(want_zh) || (want_zh && (zh_rev != i18n_rev || zh_off != want_off)))
+        {
             if want_zh {
-                let src = i18n_source(i18n_dict.as_deref(), i18n_rules.as_deref(), MAIN_I18N_OPTS);
+                let src = main_i18n_source(i18n_dict.as_deref(), i18n_rules.as_deref(), official.as_deref());
+                zh_off = want_off;
                 // Register new script first, then remove old once its identifier arrives (zero-gap).
                 zh_old_script = zh_script.take();
                 page.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": src }))?;
@@ -785,7 +863,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                 if let Some(old) = zh_old_script.take() {
                     page.send("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": old }))?;
                 }
-                // Translator v15 remembers original English strings in WeakMaps: updating with
+                // Translator v16 remembers original English strings in WeakMaps: updating with
                 // empty dict/rules restores all translated text immediately before disconnecting.
                 page.send("Runtime.evaluate", json!({ "expression": disable_i18n_expr() }))?;
                 zh_pause_rev = pause_rev;
@@ -842,7 +920,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
     }
 }
 
-/// Injects translator v15 with Swarm-specific exclude/allow/rules into `plugin://swarm--` iframes.
+/// Injects translator v16 with Swarm-specific exclude/allow/rules into `plugin://swarm--` iframes.
 fn run_swarm_frame(id: &str, ws_url: &str, shared: &SharedRef) -> Result<(), String> {
     let ws = connect_ws(ws_url, Duration::from_millis(300))?;
     let mut page = Page { ws, seq: 0 };

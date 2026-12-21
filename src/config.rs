@@ -355,6 +355,9 @@ pub struct Config {
     pub season: SeasonTheme,
     /// Translate Antigravity's UI to Chinese (i18n/, from agy-zh-pack).
     pub ui_zh: bool,
+    /// With `ui_zh`, fill in text our dictionary lacks from the Chinese pack Antigravity 2.42.0+
+    /// ships (read from this computer's Antigravity only), following `agy-zh-pack` v2.0.38.
+    pub official_i18n: bool,
     /// Language for the statusline tooltips and side panel: `zh` | `en` | `auto` (follows `ui_zh`).
     pub panel_lang: String,
     /// Behavior when Antigravity was launched without `--remote-debugging-port`: never | ask | auto.
@@ -426,6 +429,7 @@ impl Default for Config {
             bar_look: BarLook::default(),
             season: SeasonTheme::default(),
             ui_zh: false,
+            official_i18n: true,
             panel_lang: "zh".into(),
             relaunch_mode: "never".into(),
             online_updates: true,
@@ -451,6 +455,7 @@ pub struct ConfigPatch {
     pub bar_look: Option<BarLook>,
     pub season: Option<SeasonTheme>,
     pub ui_zh: Option<bool>,
+    pub official_i18n: Option<bool>,
     pub panel_lang: Option<String>,
     pub relaunch_mode: Option<String>,
     pub online_updates: Option<bool>,
@@ -622,6 +627,11 @@ pub fn default_model_rules() -> Vec<ModelRule> {
             "gemini-4-hydrogen",
             vec![],
         ),
+        // Gemini Helium (agy, 2026-12-20; agy-zh-pack v2.0.37): AI Studio's standard tier is
+        // 1.50 / 0.075 / 7.50, as Hydrogen. Matches the config name `gemini-helium-xhigh`, the API
+        // name `gemini-4-helium` and the subagents' `gemini-helium-tiered-xhigh` (not on the
+        // pricing page, estimated at the standard price).
+        rule("helium", "Gemini Helium", "Helium", 1_000_000, 1.50, 0.075, 0.0, 7.50, "gemini-helium", vec![]),
         rule(
             "orchestrator",
             "Gemini 4 Carbon",
@@ -1039,6 +1049,9 @@ pub fn apply_config_patch(plugin_data: &Path, patch: ConfigPatch) -> Config {
     if let Some(v) = patch.ui_zh {
         cfg.ui_zh = v;
     }
+    if let Some(v) = patch.official_i18n {
+        cfg.official_i18n = v;
+    }
     if let Some(v) = patch.panel_lang {
         cfg.panel_lang = sanitize_panel_lang(&v);
     }
@@ -1086,6 +1099,20 @@ mod tests {
         let (b, a) = (carbon.rates_at(before, after), carbon.rates_at(after, after));
         assert_eq!((b.input, b.cache_read, b.output), (2.0, 0.10, 10.0));
         assert_eq!((a.input, a.cache_read, a.output), (4.0, 0.20, 20.0));
+    }
+
+    #[test]
+    fn gemini_helium_has_a_built_in_price_under_every_name() {
+        let pricer = crate::pricing::Pricer::from_rules(default_model_rules(), 0);
+        for (raw, display) in [
+            ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+            ("gemini-4-helium", ""),
+            ("gemini-helium-tiered-xhigh", ""),
+        ] {
+            let (rule, rates) = pricer.rates(&crate::call::ModelId::new(raw, display), 0).unwrap();
+            assert_eq!(rule.short_name, "Helium", "{raw}");
+            assert_eq!(rates, crate::pricing::Rates::new(1.50, 0.075, 0.0, 7.50), "{raw}");
+        }
     }
 
     #[test]
@@ -1240,6 +1267,11 @@ mod tests {
         cfg.ui_zh = true;
         assert_eq!(cfg.effective_panel_lang(), "zh");
         assert!(cfg.toolbar_shortcut);
+        // Official Chinese pack fallback is on by default (agy-zh-pack v2.0.38), and an older
+        // config.toml without the key keeps it on.
+        assert!(cfg.official_i18n);
+        let old: Config = toml::from_str("ui_zh = true").unwrap();
+        assert!(old.official_i18n);
     }
 
     #[test]
