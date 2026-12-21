@@ -736,15 +736,18 @@
   };
   // The quota to show when the payload has no view for this conversation: the group of the
   // selected model, or the Gemini quota when Settings pins it (labelled when not the model's).
+  // Same as drop_gemini_code in src/quota.rs: "Gemini 4 Neon" and "Gemini Neon" (names since
+  // 2026-12-20) compare equal; "Gemini 3.8 Flash" keeps its version.
+  const dropGeminiCode = (x) => String(x || '').toLowerCase().replace(/\bgemini\s+4\s+(?=[a-z])/g, 'gemini ');
   const homeQuota = (sel) => {
     const groups = (data && data.quotaGroups) || [];
-    const s = String(sel || '').toLowerCase();
+    const s = dropGeminiCode(sel);
     let best = null, bestLen = 0;
     if (s) {
       for (const g of groups) {
-        const names = String(g.models || '').replace(/^[^:]*:/, '').split(',').map((x) => x.trim()).filter(Boolean);
+        const names = dropGeminiCode(String(g.models || '').replace(/^[^:]*:/, '')).split(',').map((x) => x.trim()).filter(Boolean);
         for (const n of names) {
-          if (s.includes(n.toLowerCase()) && n.length > bestLen) { best = g; bestLen = n.length; }
+          if (s.includes(n) && n.length > bestLen) { best = g; bestLen = n.length; }
         }
       }
       if (!best) {

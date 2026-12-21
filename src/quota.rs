@@ -568,16 +568,33 @@ impl QuotaKind {
     }
 }
 
+/// Lowercases `s` and drops the code number "4" after "Gemini" when a model name follows it:
+/// since 2026-12-20 Antigravity names models "Gemini Neon (XHigh)" where it used to write
+/// "Gemini 4 Neon (XHigh)", and conversations and quota group descriptions may carry either
+/// spelling (`agy-zh-pack` v2.0.37 compares names the same way). Versioned names such as
+/// "Gemini 3.8 Flash" are left as they are.
+pub fn drop_gemini_code(s: &str) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"\bgemini\s+4\s+([a-z])").expect("valid regex"));
+    re.replace_all(&s.to_lowercase(), "gemini $1").into_owned()
+}
+
+/// A model's family as quota group descriptions list it: the display name without its
+/// "(effort)" suffix, through [`drop_gemini_code`].
+fn model_family(display: &str) -> String {
+    drop_gemini_code(display.split(" (").next().unwrap_or(display).trim())
+}
+
 /// The quota group (from the language_server's `groups`) that `model`'s calls count against: the
 /// group whose description names the model's family, else the first group of its kind, else the
 /// first group. A missing model counts as Gemini.
 pub fn group_of<'a>(model: Option<&ModelId>, groups: &'a [Value]) -> Option<&'a Value> {
-    // "Gemini 4 Neon (XHigh)" -> "Gemini 4 Neon", as the group descriptions list models.
-    let family = model.map(|m| m.display.split(" (").next().unwrap_or(&m.display).trim()).unwrap_or("");
+    // "Gemini Neon (XHigh)" -> "gemini neon", as the group descriptions list models.
+    let family = model.map(|m| model_family(&m.display)).unwrap_or_default();
     let kind = model.map_or(QuotaKind::Gemini, QuotaKind::of_model);
     groups
         .iter()
-        .find(|g| !family.is_empty() && g["description"].as_str().unwrap_or("").contains(family))
+        .find(|g| !family.is_empty() && drop_gemini_code(g["description"].as_str().unwrap_or("")).contains(&family))
         .or_else(|| groups.iter().find(|g| QuotaKind::of_group(g["displayName"].as_str().unwrap_or("")) == kind))
         .or_else(|| groups.first())
 }
@@ -608,6 +625,28 @@ mod tests {
         assert_eq!(name(Some(ModelId::new("neon-2", "Neon 2"))), Some("Gemini Models"));
         assert_eq!(name(None), Some("Gemini Models"));
         assert!(group_of(None, &[]).is_none());
+    }
+
+    #[test]
+    fn group_of_matches_gemini_names_with_or_without_the_code_number() {
+        // Two Gemini groups, so falling back to "first Gemini group" would pick the wrong one.
+        let old = serde_json::json!([
+            { "displayName": "Gemini Pro Models", "description": "Gemini 4 Carbon, Gemini 4 Argon" },
+            { "displayName": "Gemini Fast Models", "description": "Gemini 4 Neon, Gemini 4 Hydrogen" },
+        ]);
+        let new = serde_json::json!([
+            { "displayName": "Gemini Pro Models", "description": "Gemini Carbon, Gemini Argon" },
+            { "displayName": "Gemini Fast Models", "description": "Gemini Neon, Gemini Hydrogen, Gemini Helium" },
+        ]);
+        for gs in [old.as_array().unwrap(), new.as_array().unwrap()] {
+            let name = |d: &str| group_of(Some(&ModelId::new("x", d)), gs).map(|g| g["displayName"].as_str().unwrap());
+            assert_eq!(name("Gemini Neon (XHigh)"), Some("Gemini Fast Models"));
+            assert_eq!(name("Gemini 4 Neon (XHigh)"), Some("Gemini Fast Models"));
+            assert_eq!(name("Gemini 4 Hydrogen (Orchestrator)"), Some("Gemini Fast Models"));
+            assert_eq!(name("Gemini Hydrogen"), Some("Gemini Fast Models"));
+        }
+        assert_eq!(drop_gemini_code("Gemini 4 Neon, Gemini 3.8 Flash"), "gemini neon, gemini 3.8 flash");
+        assert_eq!(drop_gemini_code("Gemini 4"), "gemini 4");
     }
 
     #[test]
