@@ -332,13 +332,18 @@
   // Dots and hyphens are equivalent, and both Gemini (under 2.39+ Guided Model Selection) and
   // Claude may append a reasoning effort suffix on the backend ID (e.g. "Gemini 3.8 Flash" →
   // "gemini-3.8-flash-high", "Claude Opus 5.5" → "claude-opus-5-5-xhigh", or "(Extra)" ↔ "-xhigh").
+  // Since 2026-12-20 Gemini display names drop the code number "4" ("Gemini Neon (XHigh)",
+  // "Gemini Helium (XHigh)") while backend IDs still carry it ("gemini-4-neon", "gemini-4-helium"):
+  // when the display name has no number after "gemini-", strip a leading numeric code from `resp`
+  // before comparing; versioned display names ("Gemini 3.8 Flash") still compare verbatim.
   const EFFORT_SUFFIX_RE = /^(low|medium|high|xhigh|max|minimal|thinking)$/;
   const modelMismatch = (display, resp) => {
     if (!display || !resp) return false;
     const d = String(display).trim();
     if (!/^(gemini|claude)\b/i.test(d)) return false;
     const base = modelBaseName(d);
-    const r = String(resp).toLowerCase().trim().replace(/\./g, '-');
+    let r = String(resp).toLowerCase().trim().replace(/\./g, '-');
+    if (/^gemini-[a-z]/.test(base)) r = r.replace(/^gemini-\d+-(?=[a-z])/, 'gemini-');
     if (r === base) return false;
     const m = /\(([^)]+)\)\s*$/.exec(d);
     if (m) {
