@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [v0.5.12] - 2026-12-23
+
+### 改进 (Improved)
+- **同步 Antigravity 2.43.0 官方 `web/preload.js`**：跟进宿主 `sidecar_sdk` 更新，支持同源样式表加载失败自动重试（500 / 1500 / 3000ms，避免切换视图缓存 iframe 时样式丢失）、在可编辑控件内本地保留 `Cmd/Ctrl(+Shift)+Enter`，以及 `window.sidecar.ui` 新增的 `removeArtifactComment`、`openExternal`、`openHostRoute` 与 `connectPlugin`。
+
+### 修复 (Fixed)
+- **修复不带代号“4”的 Gemini 模型在状态栏误报接口不一致黄字（参考 `agy-zh-pack` v2.0.37）**：Antigravity 界面名去掉代号“4”（如 `Gemini Neon (XHigh)`、`Gemini Helium (XHigh)`）后，接口仍返回带代号的模型名（如 `gemini-4-neon`、`gemini-4-helium`），导致 `web/bar.js` 的 `modelMismatch` 将其误判为不一致并标黄显示。现在界面名中 `gemini` 后不带数字时，比对前先去掉接口名开头的代号数字；带版本号的模型名（如 `Gemini 3.8 Flash`）照原样比对，真实的换模或灰测仍会标出。
+
 ## [v0.5.11] - 2026-12-21
 
 ### 新增 (Added)
@@ -204,7 +212,8 @@
 - 统一由实时引擎驱动右侧辅助面板，移除旧版 transcript 桥接代码。
 - 修复 Antigravity 重启后查找未加载对话、按模型列表匹配首页额度组、跟随系统明暗主题、`language_server` 断开后自动退出以及面板轮询同步等问题。
 
-[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.11...HEAD
+[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.12...HEAD
+[v0.5.12]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.11...v0.5.12
 [v0.5.11]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.10...v0.5.11
 [v0.5.10]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.9...v0.5.10
 [v0.5.9]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.8...v0.5.9
