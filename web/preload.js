@@ -67,7 +67,8 @@
   }
 
   // Listeners for `artifact-comment-removed`, which the host posts when a
-  // pending comment this sidecar added with an `id` is deleted or sent.
+  // pending comment this sidecar added with an `id` leaves the composer
+  // (deleted from the composer, sent, or removed via `removeArtifactComment`).
   const artifactCommentRemovedListeners = new Set();
 
   // Listen for events sent by the parent window.
@@ -76,7 +77,8 @@
   // - `workspace-change`: the active workspace changed; record it and notify
   //   subscribers.
   // - `artifact-comment-removed`: a pending comment this sidecar added with an
-  //   `id` left the composer; notify subscribers with the `id`.
+  //   `id` left the composer (deleted, sent, or removed via
+  //   `removeArtifactComment`); notify subscribers with the `id`.
   window.addEventListener('message', (event) => {
     if (event.data?.type === 'theme-change') {
       const vars = event.data.payload.cssVariables;
@@ -136,6 +138,210 @@
     document.addEventListener('DOMContentLoaded', applyBodyStyles);
   } else {
     applyBodyStyles();
+  }
+
+  // Retry failed same-origin stylesheet loads in place so hosted frames that
+  // stay cached across view switches recover from transient network drops.
+  const STYLESHEET_RETRY_PROTOCOLS = new Set(['http:', 'https:', 'plugin:']);
+  const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+  if (
+    typeof document.querySelectorAll === 'function' &&
+    typeof document.addEventListener === 'function' &&
+    typeof window.addEventListener === 'function' &&
+    typeof URL === 'function' &&
+    typeof WeakMap === 'function' &&
+    window.location &&
+    STYLESHEET_RETRY_PROTOCOLS.has(window.location.protocol) &&
+    (window.location.protocol === 'plugin:'
+      ? Boolean(window.location.host)
+      : window.location.origin !== 'null')
+  ) {
+    const STYLESHEET_RETRY_DELAYS_MS = [500, 1500, 3000];
+    const STYLESHEET_RETRY_PARAM = '_sidecar_retry';
+    const stylesheetRetryAttempts = new WeakMap();
+    const pendingStylesheetRetries = new WeakMap();
+
+    const isSameOriginUrl = (parsed) => {
+      if (parsed.protocol !== window.location.protocol) {
+        return false;
+      }
+      if (window.location.origin !== 'null' && parsed.origin !== 'null') {
+        return parsed.origin === window.location.origin;
+      }
+      return (
+        window.location.protocol === 'plugin:' &&
+        Boolean(window.location.host) &&
+        parsed.host === window.location.host
+      );
+    };
+
+    const isLinkElement = (node) =>
+      Boolean(node && node.nodeType === 1 && node.tagName === 'LINK');
+
+    const parseSameOriginStylesheetUrl = (link) => {
+      if (
+        !isLinkElement(link) ||
+        link.disabled ||
+        typeof link.rel !== 'string' ||
+        link.rel.trim().toLowerCase() !== 'stylesheet'
+      ) {
+        return null;
+      }
+      const rawHref = link.getAttribute('href');
+      if (!rawHref) {
+        return null;
+      }
+      try {
+        const baseUrl =
+          typeof document.baseURI === 'string' && document.baseURI
+            ? document.baseURI
+            : window.location.href;
+        const parsed = new URL(rawHref, baseUrl);
+        return isSameOriginUrl(parsed) ? parsed : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const canonicalStylesheetKey = (url) => {
+      const canonical = new URL(url.href);
+      canonical.searchParams.delete(STYLESHEET_RETRY_PARAM);
+      return canonical.href;
+    };
+
+    const isStylesheetLoaded = (link) => {
+      try {
+        if (link.sheet) {
+          void link.sheet.cssRules;
+          return true;
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    };
+
+    const isAlwaysLocalOrigin = () =>
+      window.location.protocol === 'plugin:' ||
+      LOOPBACK_HOSTS.has(window.location.hostname);
+
+    const cancelPendingRetry = (link) => {
+      if (!isLinkElement(link)) {
+        return;
+      }
+      const pending = pendingStylesheetRetries.get(link);
+      if (pending) {
+        pendingStylesheetRetries.delete(link);
+        pending.cancel();
+      }
+    };
+
+    const retryStylesheet = (link) => {
+      const parsed = parseSameOriginStylesheetUrl(link);
+      if (!parsed) {
+        cancelPendingRetry(link);
+        return;
+      }
+      const key = canonicalStylesheetKey(parsed);
+      const existing = pendingStylesheetRetries.get(link);
+      if (existing && existing.key === key) {
+        return;
+      }
+      cancelPendingRetry(link);
+      const prev = stylesheetRetryAttempts.get(link);
+      const attempt = prev && prev.key === key ? prev.attempt + 1 : 1;
+      if (attempt > STYLESHEET_RETRY_DELAYS_MS.length) {
+        return;
+      }
+
+      let entry;
+      const replaceLink = () => {
+        if (pendingStylesheetRetries.get(link) !== entry) {
+          return;
+        }
+        pendingStylesheetRetries.delete(link);
+        if (!link.isConnected) {
+          return;
+        }
+        const current = parseSameOriginStylesheetUrl(link);
+        if (!current || canonicalStylesheetKey(current) !== key) {
+          return;
+        }
+        const nextUrl = new URL(key);
+        nextUrl.searchParams.set(STYLESHEET_RETRY_PARAM, String(attempt));
+        const next = link.cloneNode(false);
+        next.setAttribute('href', nextUrl.href);
+        if (link.nonce) {
+          next.nonce = link.nonce;
+        }
+        stylesheetRetryAttempts.set(next, { key, attempt });
+        link.replaceWith(next);
+      };
+
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.onLine === false &&
+        !isAlwaysLocalOrigin()
+      ) {
+        window.addEventListener('online', replaceLink, { once: true });
+        entry = {
+          key,
+          cancel: () => window.removeEventListener('online', replaceLink),
+        };
+      } else {
+        const timerId = setTimeout(
+          replaceLink,
+          STYLESHEET_RETRY_DELAYS_MS[attempt - 1],
+        );
+        entry = { key, cancel: () => clearTimeout(timerId) };
+      }
+      pendingStylesheetRetries.set(link, entry);
+    };
+
+    const preExistingLinks = Array.from(document.querySelectorAll('link[href]'));
+    document.addEventListener(
+      'error',
+      (event) => {
+        retryStylesheet(event.target);
+      },
+      true,
+    );
+    document.addEventListener(
+      'load',
+      (event) => {
+        if (isLinkElement(event.target)) {
+          cancelPendingRetry(event.target);
+          stylesheetRetryAttempts.delete(event.target);
+        }
+      },
+      true,
+    );
+
+    // Stylesheets parsed before preload.js ran could have errored prior to the
+    // capture listener above; inspect only those pre-existing elements at load.
+    const retryPreExistingFailedStylesheets = () => {
+      for (const link of preExistingLinks) {
+        if (
+          !link.isConnected ||
+          pendingStylesheetRetries.has(link) ||
+          !parseSameOriginStylesheetUrl(link)
+        ) {
+          continue;
+        }
+        if (!isStylesheetLoaded(link)) {
+          retryStylesheet(link);
+        }
+      }
+      preExistingLinks.length = 0;
+    };
+
+    if (document.readyState === 'complete') {
+      retryPreExistingFailedStylesheets();
+    } else {
+      window.addEventListener('load', retryPreExistingFailedStylesheets, {
+        once: true,
+      });
+    }
   }
 
   // Forward modifier shortcut chords to the host window so global product
@@ -239,9 +445,12 @@
       return true;
     }
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      // Keep select-all, undo/redo, and Cmd/Ctrl(+Shift)+Enter (form submit /
+      // line insertion) local to editable controls.
       if (
         (!e.shiftKey && (keyLower === 'a' || keyLower === 'y')) ||
-        keyLower === 'z'
+        keyLower === 'z' ||
+        keyLower === 'enter'
       ) {
         return true;
       }
@@ -480,6 +689,170 @@
     return [...currentWorkspaceUris];
   }
 
+  const MAX_EXTERNAL_URL_LENGTH = 8192;
+
+  function normalizeExternalHttpUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') {
+      return null;
+    }
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.length > MAX_EXTERNAL_URL_LENGTH) {
+      return null;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return null;
+      }
+      if (parsed.username || parsed.password || parsed.href.length > MAX_EXTERNAL_URL_LENGTH) {
+        return null;
+      }
+      return parsed.href;
+    } catch {
+      return null;
+    }
+  }
+
+  function openExternal(url) {
+    const normalized = normalizeExternalHttpUrl(url);
+    if (!normalized) {
+      return;
+    }
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'open-external',
+          payload: { url: normalized },
+        },
+        '*',
+      );
+      return;
+    }
+    window.open(normalized, '_blank', 'noopener,noreferrer');
+  }
+
+  const CONNECT_PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+  const MAX_CONNECT_PLUGIN_IDS = 4;
+
+  function normalizeConnectPluginIds(raw) {
+    const candidates =
+      typeof raw === 'string' ? [raw] : Array.isArray(raw) ? raw : [];
+    const seen = new Set();
+    const out = [];
+    for (const item of candidates) {
+      if (typeof item !== 'string') continue;
+      const id = item.trim();
+      if (!CONNECT_PLUGIN_ID_RE.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+      if (out.length >= MAX_CONNECT_PLUGIN_IDS) break;
+    }
+    return out;
+  }
+
+  function connectPlugin(pluginIds) {
+    const normalized = normalizeConnectPluginIds(pluginIds);
+    if (normalized.length === 0) {
+      return;
+    }
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'connect-plugin',
+          payload: { pluginIds: normalized },
+        },
+        '*',
+      );
+    }
+  }
+
+  const MAX_HOST_ROUTE_PATH_LENGTH = 8192;
+  const OPEN_HOST_ROUTE_TIMEOUT_MS = 400;
+  const FORBIDDEN_HOST_ROUTE_CHARS_RE = /[#\\\x00-\x1f\x7f]/;
+  let openHostRouteSeq = 0;
+
+  function normalizeHostRoutePath(raw) {
+    if (
+      typeof raw !== 'string' ||
+      raw.length === 0 ||
+      raw.length > MAX_HOST_ROUTE_PATH_LENGTH
+    ) {
+      return null;
+    }
+    if (raw !== raw.trim()) {
+      return null;
+    }
+    if (!raw.startsWith('/') || raw.startsWith('//')) {
+      return null;
+    }
+    if (FORBIDDEN_HOST_ROUTE_CHARS_RE.test(raw)) {
+      return null;
+    }
+    return raw;
+  }
+
+  function openHostRoute(path) {
+    const normalized = normalizeHostRoutePath(path);
+    if (!normalized || !window.parent || window.parent === window) {
+      return Promise.resolve(false);
+    }
+    const requestId = `ohr-${++openHostRouteSeq}-${Math.random().toString(36).slice(2, 10)}`;
+    return new Promise((resolve) => {
+      let settled = false;
+      let timerId = null;
+
+      function finish(handled) {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        window.removeEventListener('message', onMessage);
+        resolve(handled === true);
+      }
+
+      function onMessage(event) {
+        if (event.source !== window.parent) {
+          return;
+        }
+        const data = event.data;
+        if (
+          !data ||
+          typeof data !== 'object' ||
+          data.type !== 'open-host-route-result'
+        ) {
+          return;
+        }
+        const payload = data.payload;
+        if (
+          !payload ||
+          typeof payload !== 'object' ||
+          payload.requestId !== requestId
+        ) {
+          return;
+        }
+        finish(payload.handled === true);
+      }
+
+      window.addEventListener('message', onMessage);
+      timerId = setTimeout(() => finish(false), OPEN_HOST_ROUTE_TIMEOUT_MS);
+      try {
+        window.parent.postMessage(
+          {
+            type: 'open-host-route',
+            payload: { requestId, path: normalized },
+          },
+          '*',
+        );
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
   // Expose the sidecar API to the frontend window.
   window.sidecar = {
     conversationId,
@@ -601,9 +974,22 @@
           }
         }, '*');
       },
-      // Subscribes to the removal (deleted or sent) of pending comments this
-      // sidecar added with an `id`. The listener receives the `id`. Returns an
-      // unsubscribe function.
+      // Removes a pending comment this sidecar added with `id`. The host
+      // ignores it if that comment was already deleted or sent (and hosts that
+      // predate it ignore it entirely). See sidecar.d.ts.
+      removeArtifactComment(id) {
+        if (typeof id !== 'string' || !id.trim()) {
+          return;
+        }
+        window.parent.postMessage({
+          type: 'remove-artifact-comment',
+          payload: { id }
+        }, '*');
+      },
+      // Subscribes to the removal (deleted from the composer, sent, or removed
+      // via `removeArtifactComment`) of pending comments this sidecar added
+      // with an `id`. The listener receives the `id`. Returns an unsubscribe
+      // function.
       onArtifactCommentRemoved(listener) {
         if (typeof listener !== 'function') {
           return () => {};
@@ -621,7 +1007,14 @@
           type: 'set-tab-title',
           payload: { title: typeof title === 'string' ? title : null }
         }, '*');
-      }
+      },
+      // Opens an external http(s) URL through the host window.
+      openExternal,
+      // Navigates the host window to an allowlisted host route path.
+      openHostRoute,
+      // Opens the host's remote plugin OAuth connect flow for the first
+      // matching plugin ID.
+      connectPlugin
     },
     // Credential helpers.
     auth: {
@@ -635,3 +1028,4 @@
     }
   };
 })();
+
