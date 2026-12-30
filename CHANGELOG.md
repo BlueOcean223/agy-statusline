@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [v0.5.13] - 2026-12-30
+
 ### 新增 (Added)
 - **中文界面跟着 Antigravity 的界面语言走（参考 `agy-zh-pack` v2.0.40–v2.0.41）**：Antigravity 2.43 起分批开放官方中文，界面语言写在 `<html lang>` 上，在 Antigravity「设置 → 外观 → 语言」里换。翻译器升到 v17，主窗口按它分三种情况，换语言时当场切换、不用刷新：英文界面照旧整套翻译；官方中文界面只补官方没翻、还是英文的文字（斜杠命令和技能的说明、模型说明、侧边栏的时间等），官方特意保留英文的 Skill、Hook、Fork、Issues、Pull requests 不翻；别的语言什么都不翻。Swarm 面板官方没翻，一直整套翻译。临时切回英文（`Ctrl+Option+E` / `Ctrl+Alt+E`）只在英文界面里有用，官方中文界面里按键留给应用；临时英文时换成别的界面语言，会自动结束临时英文。`Settings` 里「中文界面」「补充官方译文」「临时切回英文」三项的说明按当前界面语言显示。
 - **翻译插件市场（`Settings → 翻译插件市场`，默认打开；参考 `agy-zh-pack` v2.0.39）**：插件市场里 168 个插件的说明、示例提示词和技能说明显示中文，约 2,000 条，品牌名和插件自己的 README 保持英文。译文是上游单独的 `i18n/zh-CN.market.json`，不在安装包里：「中文界面」「在线同步词典与价格表」和这个开关都打开时才下载（约 0.4 MB），存在 `plugin_data/agy-statusline/remote/`，之后随词典每 6 小时更新；打开开关后马上下载，不用等下一次同步。译文没下载成不影响词典、规则和价格表的同步。译文排在我们的词典后面、官方中文包前面，只用于主窗口。翻译器升到 v18：整段长度上限从 1000 字放宽到 1500 字（插件的技能说明最长 1138 字），插件页左上角的路径也翻，别的页面里的项目名和文件名照旧不翻。
@@ -224,7 +226,8 @@
 - 统一由实时引擎驱动右侧辅助面板，移除旧版 transcript 桥接代码。
 - 修复 Antigravity 重启后查找未加载对话、按模型列表匹配首页额度组、跟随系统明暗主题、`language_server` 断开后自动退出以及面板轮询同步等问题。
 
-[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.12...HEAD
+[Unreleased]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.13...HEAD
+[v0.5.13]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.12...v0.5.13
 [v0.5.12]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.11...v0.5.12
 [v0.5.11]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.10...v0.5.11
 [v0.5.10]: https://github.com/BlueOcean223/agy-statusline/compare/v0.5.9...v0.5.10
