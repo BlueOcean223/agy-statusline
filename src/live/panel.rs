@@ -77,7 +77,7 @@ impl Engine {
         let first_at = own.iter().map(|p| p.call.at_ms).min().unwrap_or(0);
         let last_at = own.iter().map(|p| p.call.at_ms).max().unwrap_or(0);
         let wall_sec = ((last_at - first_at).max(0) as f64) / 1000.0;
-        let rate_per_hr = (wall_sec > 600.0).then(|| view.cost_conv / (wall_sec / 3600.0));
+        let rate_per_hr = (wall_sec > 600.0).then_some(view.cost_conv / (wall_sec / 3600.0));
 
         // Context
         let last = own.last().map(|p| p.call);
@@ -219,7 +219,7 @@ impl Engine {
                 today_tokens: req.today().tokens,
             },
             speed: PanelSpeed {
-                avg_tps: (stream_sum > 0.0).then(|| out_sum / stream_sum),
+                avg_tps: (stream_sum > 0.0).then_some(out_sum / stream_sum),
                 avg_ttft_ms: (!ttfts.is_empty()).then(|| ttfts.iter().sum::<f64>() / ttfts.len() as f64),
                 series: tps_series,
                 wall_sec,
