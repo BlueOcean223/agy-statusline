@@ -206,7 +206,7 @@ impl Tokens {
     /// prompt was empty.
     pub fn cache_hit(&self) -> Option<f64> {
         let prompt = self.cache_read + self.input;
-        (prompt > 0).then(|| self.cache_read as f64 / prompt as f64)
+        (prompt > 0).then_some(self.cache_read as f64 / prompt as f64)
     }
 
     pub fn saturating_sub(&self, o: &Tokens) -> Tokens {
@@ -308,7 +308,7 @@ impl Call {
     pub fn tps(&self) -> Option<f64> {
         let ms = self.stream_ms?;
         let out = self.tokens.output;
-        (ms > 50.0 && out > 0).then(|| out as f64 / (ms / 1000.0))
+        (ms > 50.0 && out > 0).then_some(out as f64 / (ms / 1000.0))
     }
 }
 

@@ -1532,7 +1532,8 @@ fn weekly_forecasts(
         let (cycle_usd, cycle_tokens, cap_exact) =
             cycle_spend(h, app_data, cli_dir, plugin_data, cli, day_cache, live_calls, bid, start_ms, now_ms, pricer);
         let mut cap_usd = (last.used >= 0.005 && cycle_usd > 0.0).then(|| (cycle_usd / last.used).round());
-        let mut cap_tokens = (last.used >= 0.005 && cycle_tokens > 0).then(|| (cycle_tokens as f64 / last.used) as u64);
+        let mut cap_tokens =
+            (last.used >= 0.005 && cycle_tokens > 0).then_some((cycle_tokens as f64 / last.used) as u64);
         let mut cap_exact = cap_exact;
         // Another account was used in this cycle: only this account's periods count.
         let mut mix_view = Value::Null;
@@ -1542,7 +1543,7 @@ fn weekly_forecasts(
             let used = mix_used(&mix, last.used);
             let ok = exact && used >= MIX_MIN_USED && usd > 0.0;
             cap_usd = ok.then(|| (usd / used).round());
-            cap_tokens = (ok && tok > 0).then(|| (tok as f64 / used) as u64);
+            cap_tokens = (ok && tok > 0).then_some((tok as f64 / used) as u64);
             cap_exact = exact;
             mix_view = json!({
                 "spans": mix.spans.len(),
@@ -1577,7 +1578,7 @@ fn weekly_forecasts(
                     pricer,
                 );
                 let mut p_cap_usd = (c.used >= 0.005 && p_usd > 0.0).then(|| (p_usd / c.used).round());
-                let mut p_cap_tok = (c.used >= 0.005 && p_tok > 0).then(|| (p_tok as f64 / c.used) as u64);
+                let mut p_cap_tok = (c.used >= 0.005 && p_tok > 0).then_some((p_tok as f64 / c.used) as u64);
                 let range = (c.start_ms, c.end_ms, c.start_ms + crate::quota::WEEK_MS);
                 let mixed = cycle_mix(h, samples, acct_key, bid, range, &logins).map(|mix| {
                     let (usd, tok, exact) = mix_spend(
@@ -1596,7 +1597,7 @@ fn weekly_forecasts(
                     let used = mix_used(&mix, c.used);
                     let ok = exact && used >= MIX_MIN_USED && usd > 0.0;
                     p_cap_usd = ok.then(|| (usd / used).round());
-                    p_cap_tok = (ok && tok > 0).then(|| (tok as f64 / used) as u64);
+                    p_cap_tok = (ok && tok > 0).then_some((tok as f64 / used) as u64);
                     (usd, tok)
                 });
                 // A mixed cycle shows only this account's spend, never the other account's too.

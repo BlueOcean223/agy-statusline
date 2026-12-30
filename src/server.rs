@@ -318,6 +318,7 @@ fn handle_client(stream: TcpStream, ui_token: String) {
                             "debug": !s.pages.is_empty(),
                             "uiZh": s.ui_zh,
                             "zhPaused": s.ui_zh_paused,
+                            "uiMode": s.ui_mode(),
                             "official": {
                                 "on": s.official_on,
                                 "v": s.official.as_ref().map(|o| o.v.clone()).unwrap_or_default(),

@@ -527,6 +527,9 @@ pub struct Shared {
     /// Whether each connected page's document is hidden (minimized or in the background); the
     /// quota is read less often while every window is (see `tick::quota_due`).
     pub page_hidden: HashMap<String, bool>,
+    /// What the translator does in each connected page, following its UI language: `full`
+    /// (English), `fill` (official Chinese) or `none` (another language); absent while it is off.
+    pub page_ui: HashMap<String, String>,
     /// Swarm panel iframes currently connected over CDP for optional Chinese UI.
     pub swarm_frames: HashSet<String>,
     /// Bound HTTP port of this sidecar's UI panel (used to auto-reload stuck "plugin unavailable" iframes).
@@ -569,6 +572,27 @@ pub struct Shared {
     /// page that dies mid-try frees it after a few seconds).
     pub toast_claim: Option<Instant>,
     pub wake: bool,
+}
+
+impl Shared {
+    /// Records what the translator does in one page (see [`Shared::page_ui`]). When a page goes
+    /// from English to another UI language, the temporary English override ends everywhere: the
+    /// main windows no longer have one, and the Swarm panel would be left without its button.
+    pub fn set_page_ui(&mut self, id: &str, ui: &str) {
+        let old =
+            if ui.is_empty() { self.page_ui.remove(id) } else { self.page_ui.insert(id.to_string(), ui.to_string()) };
+        if old.as_deref() == Some("full") && matches!(ui, "fill" | "none") && self.ui_zh_paused {
+            self.ui_zh_paused = false;
+            self.ui_zh_pause_rev += 1;
+            self.ui_zh_pause_origin = None;
+            self.ui_zh_pause_quiet = true;
+        }
+    }
+
+    /// The mode for the settings panel: `full` while any window is in English, `""` when unknown.
+    pub fn ui_mode(&self) -> &'static str {
+        ["full", "fill", "none"].into_iter().find(|m| self.page_ui.values().any(|v| v == m)).unwrap_or("")
+    }
 }
 
 pub type SharedRef = Arc<(Mutex<Shared>, Condvar)>;
@@ -2138,5 +2162,30 @@ mod tests {
         assert!(!payload.banked_resets[1].claimable);
         assert_eq!(payload.banked_resets[1].ineligible_reason.as_deref(), Some("usage_below_threshold"));
         assert!(payload.banked_resets[0].expire_ms < payload.banked_resets[1].expire_ms);
+    }
+
+    #[test]
+    fn temporary_english_ends_when_a_window_leaves_the_english_ui() {
+        let mut s = Shared::default();
+        assert_eq!(s.ui_mode(), "");
+        s.set_page_ui("a", "full");
+        s.set_page_ui("b", "fill");
+        assert_eq!(s.ui_mode(), "full", "one English window is enough for the temporary English button");
+        s.ui_zh_paused = true;
+        // Already in the official Chinese UI (the Swarm panel's own shortcut): nothing changes.
+        s.set_page_ui("b", "fill");
+        assert!(s.ui_zh_paused);
+        // The translator is off or was just replaced.
+        s.set_page_ui("a", "");
+        assert!(s.ui_zh_paused);
+        assert_eq!(s.ui_mode(), "fill");
+        s.set_page_ui("a", "full");
+        s.set_page_ui("a", "fill");
+        assert!(!s.ui_zh_paused);
+        assert_eq!(s.ui_zh_pause_rev, 1);
+        assert!(s.ui_zh_pause_origin.is_none() && s.ui_zh_pause_quiet);
+        s.set_page_ui("a", "none");
+        s.set_page_ui("b", "none");
+        assert_eq!(s.ui_mode(), "none");
     }
 }

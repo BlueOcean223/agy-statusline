@@ -27,6 +27,8 @@ jobs:
       - run: cargo fmt --check
       - name: JavaScript syntax
         run: for f in web/*.js i18n/translator.js; do node --check "$f"; done
+      - name: Translator tests
+        run: node --test tests/translator.test.mjs
       - name: JSON manifests
         run: for f in plugin.json hooks.json sidecars/*/sidecar.json i18n/*.json; do python3 -m json.tool "$f" > /dev/null; done
       - name: Installer scripts
