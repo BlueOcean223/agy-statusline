@@ -688,14 +688,25 @@ fn build_from(en: &Pack, zh: &Pack) -> Official {
     Official { v: String::new(), at: 0, dict, rules: out, stats: st }
 }
 
-/// Main-window dictionary and rules: ours (bundled or online, JSON text) win over the official
-/// pack, whose rules come last with their index words.
-pub fn merge(dict: &str, rules: &str, off: &Official) -> Result<(String, String), String> {
+/// Main-window dictionary and rules: ours (bundled or online, JSON text) win over the plugin
+/// marketplace translations, which win over the official pack, whose rules come last with their
+/// index words.
+pub fn merge(
+    dict: &str,
+    rules: &str,
+    market: Option<&BTreeMap<String, String>>,
+    off: Option<&Official>,
+) -> Result<(String, String), String> {
     let ours: BTreeMap<String, String> = serde_json::from_str(dict).map_err(|e| e.to_string())?;
-    let mut d = off.dict.clone();
+    let mut d = off.map(|o| o.dict.clone()).unwrap_or_default();
+    d.extend(market.into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
     d.extend(ours);
     let mut r: Vec<Value> = serde_json::from_str(rules).map_err(|e| e.to_string())?;
-    r.extend(off.rules.iter().map(|(p, rep, k)| Value::from(vec![p.as_str(), rep.as_str(), k.as_str()])));
+    r.extend(
+        off.into_iter()
+            .flat_map(|o| &o.rules)
+            .map(|(p, rep, k)| Value::from(vec![p.as_str(), rep.as_str(), k.as_str()])),
+    );
     Ok((serde_json::to_string(&d).map_err(|e| e.to_string())?, serde_json::to_string(&r).map_err(|e| e.to_string())?))
 }
 
@@ -1052,12 +1063,25 @@ mod tests {
         off.dict.insert("Settings".into(), "设定（官方）".into());
         off.dict.insert("New text".into(), "新文字".into());
         off.rules.push(("^x$".into(), "y".into(), "xx".into()));
-        let (d, r) = merge(r#"{"Settings":"设置","Old":"旧"}"#, r#"[["^a$","b"]]"#, &off).unwrap();
+        let (d, r) = merge(r#"{"Settings":"设置","Old":"旧"}"#, r#"[["^a$","b"]]"#, None, Some(&off)).unwrap();
         let d: BTreeMap<String, String> = serde_json::from_str(&d).unwrap();
         assert_eq!(d["Settings"], "设置");
         assert_eq!(d["New text"], "新文字");
         assert_eq!(d["Old"], "旧");
         assert_eq!(r, r#"[["^a$","b"],["^x$","y","xx"]]"#);
+        // Marketplace translations sit between ours and the official pack, with or without it.
+        let market = BTreeMap::from([
+            ("Settings".to_string(), "市场".to_string()),
+            ("New text".to_string(), "市场文字".to_string()),
+            ("Read mail.".to_string(), "读邮件。".to_string()),
+        ]);
+        let get = |off: Option<&Official>| -> BTreeMap<String, String> {
+            serde_json::from_str(&merge(r#"{"Settings":"设置"}"#, "[]", Some(&market), off).unwrap().0).unwrap()
+        };
+        let d = get(Some(&off));
+        assert_eq!((d["Settings"].as_str(), d["New text"].as_str()), ("设置", "市场文字"));
+        let d = get(None);
+        assert_eq!((d.len(), d["Read mail."].as_str()), (3, "读邮件。"));
     }
 
     #[test]

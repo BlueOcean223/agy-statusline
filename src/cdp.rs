@@ -18,7 +18,7 @@ use crate::http;
 use crate::live::{SharedRef, wake};
 use crate::official_i18n::Official;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -80,13 +80,19 @@ fn i18n_source(dict: Option<&str>, rules: Option<&str>, opts: &str) -> String {
     format!("try {{ ({I18N_TRANSLATOR})({d}, {r}, {opts}); }} catch (e) {{ console.warn('agy i18n', e); }}")
 }
 
-/// The main-window translator source: ours (bundled or online), plus the official Chinese pack
-/// after it when one is loaded and turned on. Swarm frames never get the official pack.
-fn main_i18n_source(dict: Option<&str>, rules: Option<&str>, official: Option<&Official>) -> String {
-    if let Some(off) = official {
-        match crate::official_i18n::merge(dict.unwrap_or(I18N_DICT), rules.unwrap_or(I18N_RULES), off) {
+/// The main-window translator source: ours (bundled or online), then the plugin marketplace
+/// translations, then the official Chinese pack, each when loaded and turned on. Swarm frames
+/// only get ours.
+fn main_i18n_source(
+    dict: Option<&str>,
+    rules: Option<&str>,
+    market: Option<&BTreeMap<String, String>>,
+    official: Option<&Official>,
+) -> String {
+    if market.is_some() || official.is_some() {
+        match crate::official_i18n::merge(dict.unwrap_or(I18N_DICT), rules.unwrap_or(I18N_RULES), market, official) {
             Ok((d, r)) => return i18n_source(Some(&d), Some(&r), MAIN_I18N_OPTS),
-            Err(e) => eprintln!("[agy-statusline] official zh-CN pack not merged: {e}"),
+            Err(e) => eprintln!("[agy-statusline] marketplace and official translations not merged: {e}"),
         }
     }
     i18n_source(dict, rules, MAIN_I18N_OPTS)
@@ -819,6 +825,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
             i18n_rev,
             want_off,
             official,
+            market,
             i18n_dict,
             i18n_rules,
             pause_rev,
@@ -837,6 +844,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                     s.i18n_rev,
                     want_off,
                     if need_zh_src && want_off.is_some() { s.official.clone() } else { None },
+                    if need_zh_src { s.market.clone() } else { None },
                     if need_zh_src { s.i18n_dict.clone() } else { None },
                     if need_zh_src { s.i18n_rules.clone() } else { None },
                     s.ui_zh_pause_rev,
@@ -852,7 +860,12 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
             && (zh_applied != Some(want_zh) || (want_zh && (zh_rev != i18n_rev || zh_off != want_off)))
         {
             if want_zh {
-                let src = main_i18n_source(i18n_dict.as_deref(), i18n_rules.as_deref(), official.as_deref());
+                let src = main_i18n_source(
+                    i18n_dict.as_deref(),
+                    i18n_rules.as_deref(),
+                    market.as_deref(),
+                    official.as_deref(),
+                );
                 zh_off = want_off;
                 // Register new script first, then remove old once its identifier arrives (zero-gap).
                 zh_old_script = zh_script.take();

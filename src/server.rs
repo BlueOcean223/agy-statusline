@@ -306,6 +306,8 @@ fn handle_client(stream: TcpStream, ui_token: String) {
         ("GET", "/api/live-status") => {
             let out = match LIVE.get() {
                 Some(shared) => {
+                    // Read first: the updater's lock is never taken while holding the shared state.
+                    let (market_busy, market_err) = updater::market_status();
                     let s = shared.0.lock().map(|s| {
                         json!({
                             "cdp": s.cdp_status,
@@ -325,6 +327,11 @@ fn handle_client(stream: TcpStream, ui_token: String) {
                                 "n": s.official.as_ref().map_or(0, |o| o.stats.plain),
                                 "r": s.official.as_ref().map_or(0, |o| o.stats.rules),
                                 "err": crate::official_i18n::last_error(),
+                            },
+                            "market": {
+                                "n": s.market.as_ref().map_or(0, |m| m.len()),
+                                "busy": market_busy,
+                                "err": market_err,
                             },
                             "relaunch": relaunch::status_json(&plugin_data),
                         })
@@ -409,21 +416,24 @@ fn handle_client(stream: TcpStream, ui_token: String) {
         }
         ("POST", "/api/config") => {
             let patch: ConfigPatch = serde_json::from_slice(&body).unwrap_or_default();
-            let toggle_sync = patch.online_data_sync;
-            let prev_ui_zh = load_config(&plugin_data).ui_zh;
+            let toggle_data = patch.online_data_sync.is_some() || patch.market_i18n.is_some();
+            let prev = load_config(&plugin_data);
             let cfg = apply_config_patch(&plugin_data, patch);
             if let Some(shared) = LIVE.get() {
                 if let Ok(mut s) = shared.0.lock() {
                     s.season = cfg.season.clone();
                     s.official_on = cfg.official_i18n;
-                    if cfg.ui_zh != prev_ui_zh {
+                    if cfg.ui_zh != prev.ui_zh {
                         s.ui_zh_paused = false;
                         s.ui_zh_pause_rev += 1;
                         s.ui_zh_pause_origin = None;
                     }
                 }
-                if let Some(en) = toggle_sync {
-                    updater::apply_remote_cache_to_shared(&plugin_data, shared, en);
+                if toggle_data && (cfg.online_data_sync, cfg.market_i18n) != (prev.online_data_sync, prev.market_i18n) {
+                    updater::apply_remote_cache_to_shared(&plugin_data, shared, cfg.online_data_sync);
+                }
+                if cfg.wants_market() && !prev.wants_market() {
+                    updater::fetch_market_soon(&plugin_data, shared);
                 }
                 wake(shared);
             }

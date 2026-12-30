@@ -358,6 +358,9 @@ pub struct Config {
     /// With `ui_zh`, fill in text our dictionary lacks from the Chinese pack Antigravity 2.42.0+
     /// ships (read from this computer's Antigravity only), following `agy-zh-pack` v2.0.38.
     pub official_i18n: bool,
+    /// With `ui_zh` and `online_data_sync`, download and use the plugin marketplace translations
+    /// (a separate file that is not bundled), following `agy-zh-pack` v2.0.39.
+    pub market_i18n: bool,
     /// Language for the statusline tooltips and side panel: `zh` | `en` | `auto` (follows `ui_zh`).
     pub panel_lang: String,
     /// Behavior when Antigravity was launched without `--remote-debugging-port`: never | ask | auto.
@@ -430,6 +433,7 @@ impl Default for Config {
             season: SeasonTheme::default(),
             ui_zh: false,
             official_i18n: true,
+            market_i18n: true,
             panel_lang: "zh".into(),
             relaunch_mode: "never".into(),
             online_updates: true,
@@ -456,6 +460,7 @@ pub struct ConfigPatch {
     pub season: Option<SeasonTheme>,
     pub ui_zh: Option<bool>,
     pub official_i18n: Option<bool>,
+    pub market_i18n: Option<bool>,
     pub panel_lang: Option<String>,
     pub relaunch_mode: Option<String>,
     pub online_updates: Option<bool>,
@@ -495,6 +500,11 @@ fn sanitize_panel_lang(s: &str) -> String {
 }
 
 impl Config {
+    /// Whether the plugin marketplace translations are to be downloaded and kept up to date.
+    pub fn wants_market(&self) -> bool {
+        self.ui_zh && self.online_data_sync && self.market_i18n
+    }
+
     /// Effective language (`"zh"` or `"en"`) for statusline tooltips and the side panel.
     pub fn effective_panel_lang(&self) -> &'static str {
         match self.panel_lang.as_str() {
@@ -1052,6 +1062,9 @@ pub fn apply_config_patch(plugin_data: &Path, patch: ConfigPatch) -> Config {
     if let Some(v) = patch.official_i18n {
         cfg.official_i18n = v;
     }
+    if let Some(v) = patch.market_i18n {
+        cfg.market_i18n = v;
+    }
     if let Some(v) = patch.panel_lang {
         cfg.panel_lang = sanitize_panel_lang(&v);
     }
@@ -1272,6 +1285,12 @@ mod tests {
         assert!(cfg.official_i18n);
         let old: Config = toml::from_str("ui_zh = true").unwrap();
         assert!(old.official_i18n);
+        // So are the marketplace translations (v2.0.39), but nothing is downloaded without the
+        // Chinese UI or with online sync off.
+        assert!(old.market_i18n && old.wants_market());
+        assert!(!Config::default().wants_market(), "the Chinese UI is off by default");
+        assert!(!Config { online_data_sync: false, ..old.clone() }.wants_market());
+        assert!(!Config { market_i18n: false, ..old }.wants_market());
     }
 
     #[test]

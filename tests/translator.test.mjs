@@ -175,3 +175,40 @@ test('菜单说明：英文界面也翻；临时英文、别的语言时不盖',
   assert.equal(p.zh(), '调用一组智能体。');
   assert.equal(menu(SPLIT, { lang: 'ja', dict: MENU }).zh(), null);
 });
+
+// ---------- 插件市场（v18）：路径栏只在插件页里翻，超长的技能说明也翻 ----------
+function crumb(pathname, text, dict = { Plugins: '插件', Gmail: '谷歌邮箱' }) {
+  let cb;
+  const mk = (tid) => {
+    const el = { nodeType: 1, matches: () => false, hasAttribute: () => false, getAttribute: () => null, setAttribute() {}, removeAttribute() {}, querySelectorAll: () => [] };
+    el.closest = (sel) => (tid && sel.includes(`[data-testid="${tid}"]`) ? el : null);
+    return el;
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.NodeFilter = { SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 };
+  globalThis.MutationObserver = class { constructor(f) { cb = f; } observe() {} disconnect() {} };
+  globalThis.document = { documentElement: {}, body: mk(null), addEventListener() {}, createTreeWalker: () => ({ nextNode: () => null }) };
+  const loc = { pathname };
+  new Function('location', SRC + '\nreturn agyI18n;')(loc)(dict, [], MAIN);
+  const node = { nodeType: 3, nodeValue: text, parentElement: mk('breadcrumb-segment'), isConnected: true };
+  const fire = () => cb([{ type: 'characterData', target: node }]);
+  fire();
+  return { node, loc, fire };
+}
+
+test('路径栏：插件页里翻，别的页面里的项目名、文件名不翻；换页面后马上按新地址判断', () => {
+  assert.equal(crumb('/customizations/plugins', 'Plugins').node.nodeValue, '插件');
+  const p = crumb('/c/1', 'Plugins');
+  assert.equal(p.node.nodeValue, 'Plugins');
+  p.loc.pathname = '/customizations/plugins/gmail';
+  p.fire();
+  assert.equal(p.node.nodeValue, '插件', '“不翻”的判断没有被记住 10 秒');
+});
+
+test('1000 到 1500 字的技能说明也翻，更长的不翻', () => {
+  const long = 'Use this skill. ' + 'x'.repeat(1184);
+  const tooLong = 'Use this skill. ' + 'x'.repeat(1584);
+  const dict = { [long]: '使用此技能。', [tooLong]: '太长' };
+  assert.equal(page('zh-CN', [long], { dict }).out()[0], '使用此技能。');
+  assert.equal(page('zh-CN', [tooLong], { dict }).out()[0], tooLong);
+});

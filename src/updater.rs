@@ -31,6 +31,10 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_DICT_ENTRIES: usize = 2400;
 const MIN_RULE_ENTRIES: usize = 45;
+const MIN_MARKET_ENTRIES: usize = 100;
+/// Longer marketplace keys or translations are dropped (the longest real key has 1,138 characters).
+const MARKET_TEXT_MAX: usize = 2000;
+const MARKET_FILE: &str = "zh-CN.market.json";
 
 // Automatic plugin updates (off by default; `config.auto_update`), following `agy-zh-pack` v2.0.35:
 // a release is installed automatically only once it has been out for a day, so a bad release can
@@ -109,6 +113,9 @@ pub struct DataSyncState {
     pub rule_entries: usize,
     pub prices_updated: String,
     pub prices_models: usize,
+    /// Why the plugin marketplace translations could not be fetched; the rest was synced.
+    #[serde(default)]
+    pub market_error: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -845,6 +852,17 @@ fn validate_rules(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(valid)
 }
 
+fn validate_market(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map: BTreeMap<String, String> =
+        serde_json::from_str(text).map_err(|e| format!("bad marketplace JSON: {e}"))?;
+    let fits = |s: &str| !s.is_empty() && s.chars().count() <= MARKET_TEXT_MAX;
+    map.retain(|k, v| fits(k) && fits(v));
+    if map.len() < MIN_MARKET_ENTRIES {
+        return Err(format!("插件市场译文条数异常（仅 {} 条）", map.len()));
+    }
+    Ok(map)
+}
+
 fn validate_prices(text: &str) -> Result<OnlinePrices, String> {
     let p: OnlinePrices = serde_json::from_str(text).map_err(|e| format!("bad prices JSON: {e}"))?;
     if p.models.len() < 5 {
@@ -887,13 +905,15 @@ fn merge_rules_with_bundled(remote: &[(String, String)]) -> Result<String, Strin
     serde_json::to_string(&merged).map_err(|e| e.to_string())
 }
 
-/// Applies cached remote dict/rules/prices (or clears them when `online_data_sync` is disabled).
+/// Applies cached remote dict/rules/prices and marketplace translations (or clears them when `online_data_sync` is disabled).
 pub fn apply_remote_cache_to_shared(plugin_data: &Path, shared: &SharedRef, enabled: bool) {
     if !enabled {
         if let Ok(mut s) = shared.0.lock() {
-            let changed = s.i18n_dict.is_some() || s.i18n_rules.is_some() || s.online_prices.is_some();
+            let changed =
+                s.i18n_dict.is_some() || s.i18n_rules.is_some() || s.market.is_some() || s.online_prices.is_some();
             s.i18n_dict = None;
             s.i18n_rules = None;
+            s.market = None;
             s.online_prices = None;
             if changed {
                 s.i18n_rev += 1;
@@ -914,12 +934,19 @@ pub fn apply_remote_cache_to_shared(plugin_data: &Path, shared: &SharedRef, enab
         .ok()
         .and_then(|t| validate_rules(&t).ok())
         .and_then(|r| merge_rules_with_bundled(&r).ok());
+    let market = load_config(plugin_data)
+        .market_i18n
+        .then(|| fs::read_to_string(remote_dir.join(MARKET_FILE)).ok())
+        .flatten()
+        .and_then(|t| validate_market(&t).ok())
+        .map(Arc::new);
 
     if let Ok(mut s) = shared.0.lock() {
-        let i18n_changed = s.i18n_dict != dict_json || s.i18n_rules != rules_json;
+        let i18n_changed = s.i18n_dict != dict_json || s.i18n_rules != rules_json || s.market != market;
         s.online_prices = prices;
         s.i18n_dict = dict_json;
         s.i18n_rules = rules_json;
+        s.market = market;
         if i18n_changed {
             s.i18n_rev += 1;
         }
@@ -929,7 +956,8 @@ pub fn apply_remote_cache_to_shared(plugin_data: &Path, shared: &SharedRef, enab
 }
 
 /// Fetches latest `zh-CN.json`, `zh-CN.rules.json`, and `prices.json` from `ncdeng/agy-zh-pack`
-/// pinned to the latest `main` commit SHA to avoid stale CDN mirrors.
+/// pinned to the latest `main` commit SHA to avoid stale CDN mirrors, plus the plugin marketplace
+/// translations when they are wanted ([`Config::wants_market`]); those failing alone is no error.
 pub fn sync_remote_data(plugin_data: &Path, shared: &SharedRef) -> Result<DataSyncState, String> {
     {
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
@@ -1004,6 +1032,16 @@ pub fn sync_remote_data(plugin_data: &Path, shared: &SharedRef) -> Result<DataSy
         write_atomic(&remote_dir.join("zh-CN.rules.json"), &rules_text).map_err(|e| e.to_string())?;
         write_atomic(&remote_dir.join("prices.json"), &prices_text).map_err(|e| e.to_string())?;
 
+        // Read late, so turning it on during a sync still counts. A failure keeps the cached file.
+        let market_error = load_config(plugin_data)
+            .wants_market()
+            .then(|| {
+                let text = fetch_text(&agent, &format!("{file_base}i18n/{MARKET_FILE}"))?;
+                validate_market(&text)?;
+                write_atomic(&remote_dir.join(MARKET_FILE), &text).map_err(|e| e.to_string())
+            })
+            .and_then(Result::err);
+
         let state = DataSyncState {
             synced_at: now_ms(),
             source_host: host_of(mirror_base),
@@ -1012,6 +1050,7 @@ pub fn sync_remote_data(plugin_data: &Path, shared: &SharedRef) -> Result<DataSy
             rule_entries: rules_vec.len(),
             prices_updated: prices.updated,
             prices_models: prices.models.len(),
+            market_error,
             error: None,
         };
         if let Ok(s) = serde_json::to_string_pretty(&state) {
@@ -1035,6 +1074,40 @@ pub fn sync_remote_data(plugin_data: &Path, shared: &SharedRef) -> Result<DataSy
             Err(e)
         }
     }
+}
+
+/// For the side panel: whether a sync is running, and why the last download of the marketplace
+/// translations (or the whole sync) failed.
+pub fn market_status() -> (bool, String) {
+    let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    let ds = &rt.data_sync;
+    (rt.syncing_data, ds.error.clone().or_else(|| ds.market_error.clone()).unwrap_or_default())
+}
+
+/// Whether marketplace translations were downloaded before.
+fn market_cached(plugin_data: &Path) -> bool {
+    plugin_data.join("remote").join(MARKET_FILE).is_file()
+}
+
+/// Downloads the marketplace translations right away once they are wanted (the Chinese UI, their
+/// switch or online sync was just turned on) instead of at the next 6-hourly sync.
+pub fn fetch_market_soon(plugin_data: &Path, shared: &SharedRef) {
+    if !load_config(plugin_data).wants_market() || market_cached(plugin_data) {
+        return;
+    }
+    let (plugin_data, shared) = (plugin_data.to_path_buf(), shared.clone());
+    thread::spawn(move || {
+        // A sync already running may have passed the point where it decides about them.
+        for _ in 0..60 {
+            if !runtime().lock().map(|r| r.syncing_data).unwrap_or(false) {
+                break;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        if load_config(&plugin_data).wants_market() && !market_cached(&plugin_data) {
+            let _ = sync_remote_data(&plugin_data, &shared);
+        }
+    });
 }
 
 /// Loads persisted caches immediately and launches the 6-hour background update & sync loop.
@@ -1206,6 +1279,35 @@ mod tests {
         let raw_rules: Vec<(String, String)> = serde_json::from_str(BUNDLED_RULES).expect("bundled rules JSON");
         let valid_rules = validate_rules(BUNDLED_RULES).expect("bundled rules valid");
         assert_eq!(valid_rules.len(), raw_rules.len(), "every bundled regex rule should compile");
+    }
+
+    #[test]
+    fn marketplace_translations_are_checked_and_follow_their_switch() {
+        let good: BTreeMap<String, String> = (0..120).map(|i| (format!("Text {i}"), format!("文字 {i}"))).collect();
+        let mut raw = good.clone();
+        raw.insert("Empty".into(), String::new());
+        raw.insert("x".repeat(MARKET_TEXT_MAX + 1), "太长".into());
+        let text = serde_json::to_string(&raw).unwrap();
+        assert_eq!(validate_market(&text).unwrap(), good, "empty and overlong entries are dropped");
+        assert!(validate_market(r#"{"Only":"一条"}"#).is_err(), "a cut-off file is refused");
+        assert!(validate_market("[]").is_err());
+
+        let dir = std::env::temp_dir().join(format!("agy-market-{}", std::process::id()));
+        fs::create_dir_all(dir.join("remote")).unwrap();
+        fs::write(dir.join("remote").join(MARKET_FILE), &text).unwrap();
+        let shared: SharedRef = Default::default();
+        let apply = |cfg: &str, online: bool| {
+            fs::write(dir.join("config.toml"), cfg).unwrap();
+            apply_remote_cache_to_shared(&dir, &shared, online);
+            let s = shared.0.lock().unwrap();
+            (s.market.as_ref().map(|m| m.len()), s.i18n_rev)
+        };
+        assert_eq!(apply("ui_zh = true\n", true), (Some(120), 1));
+        assert_eq!(apply("ui_zh = true\n", true), (Some(120), 1), "unchanged: nothing is injected again");
+        assert_eq!(apply("ui_zh = true\nmarket_i18n = false\n", true), (None, 2));
+        assert_eq!(apply("ui_zh = true\nmarket_i18n = true\n", true), (Some(120), 3));
+        assert_eq!(apply("ui_zh = true\n", false), (None, 4), "online sync off: not used");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

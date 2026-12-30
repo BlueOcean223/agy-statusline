@@ -2123,6 +2123,7 @@
       bar_segments: seg,
       ui_zh: $('cfg-zh').checked,
       official_i18n: $('cfg-official') ? $('cfg-official').checked : true,
+      market_i18n: $('cfg-market') ? $('cfg-market').checked : true,
       panel_lang: langActive ? langActive.dataset.lang : 'zh',
       relaunch_mode: rlActive ? rlActive.dataset.rl : 'never',
       quota_source: qsrcActive ? qsrcActive.dataset.qsrc : 'auto',
@@ -2176,6 +2177,18 @@
     return tr('连上主窗口后读取', 'Loads after the main window is connected');
   }
 
+  // Sub-line under "Translate the plugin marketplace" (following agy-zh-pack v2.0.39).
+  function marketSub(c, st) {
+    if (!c.ui_zh) return tr('要先打开「中文界面」', 'Turn on Chinese UI first');
+    if (c.online_data_sync === false) return tr('要先打开「在线同步词典与价格表」', 'Turn on "Sync dictionary & prices online" first');
+    if (c.market_i18n === false) return tr('插件介绍保持英文，不下载译文', 'Plugin descriptions stay in English; nothing is downloaded');
+    const m = st && st.market;
+    if (m && m.n) return tr(`插件市场的 ${m.n} 条介绍有中文`, `${m.n} marketplace texts have Chinese`);
+    if (m && m.busy) return tr('正在下载译文…', 'Downloading…');
+    if (m && m.err) return tr('译文没下载成，之后会再试，也可以点下面的「同步」', 'Download failed; it is tried again later, or click "Sync" below');
+    return tr('连上网后下载，约 0.4 MB', 'Downloads when online, about 0.4 MB');
+  }
+
   // Sub-line under "Update the plugin automatically" (following agy-zh-pack v2.0.35).
   function autoUpdateSub(c, s) {
     if (c.online_updates === false) return tr('要先打开「自动检查插件更新」', 'Turn on "Auto-check plugin updates" first');
@@ -2203,7 +2216,15 @@
     if (offSw) offSw.disabled = !patch.ui_zh;
     const offSub = $('official-sub');
     if (offSub) offSub.textContent = officialSub(patch, liveStatus);
+    renderMarketRow(patch, liveStatus);
     scheduleSave(patch);
+  }
+
+  function renderMarketRow(c, st) {
+    const sw = $('cfg-market');
+    if (sw) sw.disabled = !c.ui_zh || c.online_data_sync === false;
+    const sub = $('market-sub');
+    if (sub) sub.textContent = marketSub(c, st);
   }
 
   function tipBtn(id) {
@@ -2348,6 +2369,18 @@
           </label>
         </div>
         ${openTip === 'official' ? `<div class="tip-drawer">${tr('Antigravity 2.42.0 起自带官方中文包，2.43.0 起分批开放官方中文界面。界面还是英文时，我们词典没有的文字，用这个中文包补上；我们词典里有的照旧用我们的，功能名保留英文、单独出现的歧义词不翻，官方的“您”统一成“你”。中文包只从你电脑上的 Antigravity 读取，存在插件数据目录的 official-i18n.json，不上传、不分发；Antigravity 升级后自动重新读取。智能体写的内容（运行状态行、任务标题等）不套官方句式。只用于主窗口，Swarm 面板不用。', 'Antigravity 2.42.0 and later ship an official Chinese pack; the official Chinese UI has been rolling out since 2.43.0. While the UI is in English, text our dictionary does not cover is filled in from it; our dictionary always comes first, feature names stay English, and ambiguous single words stay untranslated. The pack is read only from Antigravity on this computer and cached in official-i18n.json in the plugin data folder; it is never uploaded or shared, and it is read again after Antigravity updates. Agent-written text (status line, task titles) is not changed by its patterns. Main windows only, not the Swarm panel.')}</div>` : ''}
+
+        <div class="item">
+          <div class="item-info">
+            <div class="item-title">${tr('翻译插件市场', 'Translate the plugin marketplace')} ${tipBtn('market')}</div>
+            <div class="item-sub" id="market-sub">${marketSub(c, liveStatus)}</div>
+          </div>
+          <label class="m3-sw">
+            <input id="cfg-market" type="checkbox" ${c.market_i18n !== false ? 'checked' : ''} ${c.ui_zh && c.online_data_sync !== false ? '' : 'disabled'} />
+            <span></span>
+          </label>
+        </div>
+        ${openTip === 'market' ? `<div class="tip-drawer">${tr('把插件市场里的插件说明、示例提示词和技能说明翻成中文，品牌名和插件自己的 README 保持英文。译文来自 agy-zh-pack，单独一个文件，不在安装包里：中文界面、在线同步和这个开关都打开时才下载（约 0.4 MB），之后跟着词典每 6 小时更新一次。关掉后不再使用，也不再下载。', 'Translates plugin descriptions, sample prompts and skill descriptions in the plugin marketplace; brand names and the plugins\' own READMEs stay in English. The translations come from agy-zh-pack as a separate file that is not in the package: it is downloaded (about 0.4 MB) only while the Chinese UI, online sync and this switch are all on, then updated with the dictionary every 6 hours. Turning it off stops both using and downloading it.')}</div>` : ''}
 
         <div class="item">
           <div class="item-info">
@@ -2973,6 +3006,11 @@
           official_i18n: $('cfg-official') ? $('cfg-official').checked : j.official?.on !== false,
         }, j);
       }
+      renderMarketRow({
+        ...zhNow,
+        online_data_sync: $('cfg-data-sync') ? $('cfg-data-sync').checked : true,
+        market_i18n: $('cfg-market') ? $('cfg-market').checked : true,
+      }, j);
       renderHealthBanner();
       renderMacLauncher();
     } catch (e) {

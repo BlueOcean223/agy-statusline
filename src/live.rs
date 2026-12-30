@@ -558,6 +558,9 @@ pub struct Shared {
     /// Optional online i18n dictionary/rules (merged with bundled), pushed when `i18n_rev` increments.
     pub i18n_dict: Option<String>,
     pub i18n_rules: Option<String>,
+    /// Plugin marketplace translations for the main windows (`None`: turned off or not downloaded
+    /// yet), covered by `i18n_rev` too.
+    pub market: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
     pub i18n_rev: u64,
     /// Optional online price table from `ncdeng/agy-zh-pack`'s `data/prices.json`.
     pub online_prices: Option<OnlinePrices>,
