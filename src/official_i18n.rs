@@ -2,8 +2,8 @@
 //! (ported from `agy-zh-pack` v2.0.38 `lib/official-i18n.mjs`, MIT, see `i18n/LICENSE`).
 //!
 //! Since 2.42.0 the front end looks its strings up with `chrome.i18n.getMessage("<id>")`, from
-//! packs served by the main window itself at `/i18n/<lang>.json` (`en`, `zh-CN`, ...). Google
-//! keeps the Chinese UI behind a server-side switch for now, so the UI is still English. The
+//! packs served by the main window itself at `/i18n/<lang>.json` (`en`, `zh-CN`, ...). The
+//! official Chinese UI has been rolling out in stages since 2.43.0; elsewhere the UI is English. The
 //! CDP thread reads `en.json` and `zh-CN.json` from the user's own Antigravity (see
 //! [`catalog_expr`]); [`build`] pairs them into an "English → Chinese" dictionary and pattern
 //! rules, which go after our own dictionary and rules:
@@ -16,7 +16,7 @@
 //! text, text with `$PLACEHOLDER$`s, or ICU (`{COUNT, plural, =1 {# item} other {# items}}`,
 //! possibly with `{name}` arguments). Plain text goes into the dictionary; the other two become
 //! `[regex, replacement, index word]` rules. The index word is the longest English word of the
-//! pattern (lowercased): translator v16 only tries the rules filed under the words a text
+//! pattern (lowercased): the translator only tries the rules filed under the words a text
 //! contains instead of all of them (see `i18n/translator.js`).
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -707,9 +707,15 @@ pub fn catalog_expr(have: Option<&str>) -> String {
     let have = serde_json::to_string(&have).unwrap_or_else(|_| "null".into());
     format!(
         r#"(async (have) => {{
-  const u = [...document.scripts].map((s) => s.src).find((x) => /\/main\.js\?v=/.test(x || ''));
-  const v = u ? new URL(u).searchParams.get('v') || '' : '';
-  if (have !== null && v === have) return {{ v, same: true }};
+  const ver = () => {{
+    const u = [...document.scripts].map((s) => s.src).find((x) => /\/main\.js\?v=/.test(x || ''));
+    return u ? new URL(u).searchParams.get('v') || '' : '';
+  }};
+  // The main.js tag may not be there yet on a page that is still loading: wait up to 5 seconds.
+  let v = ver();
+  for (let i = 0; i < 10 && !v; i++) {{ await new Promise((r) => setTimeout(r, 500)); v = ver(); }}
+  // Without a version nothing says the cached packs are current: read them again.
+  if (v && v === have) return {{ v, same: true }};
   const q = v ? '?v=' + encodeURIComponent(v) : '';
   const get = async (p) => {{
     const c = new AbortController();
@@ -1066,5 +1072,7 @@ mod tests {
         let expr = catalog_expr(Some("abc"));
         assert!(expr.contains("})(\"abc\")") && expr.contains("/i18n/zh-CN.json"));
         assert!(catalog_expr(None).ends_with("})(null)"));
+        // A page without a version yet is waited for, and never counts as the cached version.
+        assert!(expr.contains("i < 10 && !v") && expr.contains("if (v && v === have)"));
     }
 }

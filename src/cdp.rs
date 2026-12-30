@@ -28,15 +28,17 @@ use tungstenite::{Message, WebSocket};
 
 const BAR_JS: &str = include_str!("../web/bar.js");
 const SEASON_JS: &str = include_str!("../web/season.js");
-// Chinese UI from agy-zh-pack (MIT, see i18n/LICENSE): translator v16 with detached-node guard,
-// scoped context overrides, sentence fallback, temporary English toggle, per-frame options, and
-// indexed rules from Antigravity's own Chinese pack (main windows only, see `official_i18n`).
+// Chinese UI from agy-zh-pack (MIT, see i18n/LICENSE): translator v17 with detached-node guard,
+// scoped context overrides, sentence fallback, temporary English toggle, per-frame options, indexed
+// rules from Antigravity's own Chinese pack (main windows only, see `official_i18n`), and a mode
+// that follows the UI language (`<html lang>`): full in English, only what the official text left in
+// English in Chinese, nothing in other languages. `frame` opts Swarm out of that: always full.
 const I18N_TRANSLATOR: &str = include_str!("../i18n/translator.js");
 const I18N_DICT: &str = include_str!("../i18n/zh-CN.json");
 const I18N_RULES: &str = include_str!("../i18n/zh-CN.rules.json");
 
 const MAIN_I18N_OPTS: &str = r#"{"noMissing":true}"#;
-const SWARM_I18N_OPTS: &str = r##"{"noMissing":true,"exclude":["[data-testid=\"swarm-message\"]","[data-testid=\"swarm-running-activity\"]","[data-testid=\"swarm-member-chip\"]",".o2-runt",".o2-thg",".o2-thn",".msg-body","#swarm-title","#raw"],"allow":["[data-testid=\"swarm-message-more\"]",".o2-thn > span","[data-testid=\"swarm-filters\"] option","[data-testid=\"swarm-channel-filter\"] option"],"rules":[["^From (\\S+)$","来自 $1"],["^To (@?\\S+)$","发给 $1"]]}"##;
+const SWARM_I18N_OPTS: &str = r##"{"noMissing":true,"frame":true,"exclude":["[data-testid=\"swarm-message\"]","[data-testid=\"swarm-running-activity\"]","[data-testid=\"swarm-member-chip\"]",".o2-runt",".o2-thg",".o2-thn",".msg-body","#swarm-title","#raw"],"allow":["[data-testid=\"swarm-message-more\"]",".o2-thn > span","[data-testid=\"swarm-filters\"] option","[data-testid=\"swarm-channel-filter\"] option"],"rules":[["^From (\\S+)$","来自 $1"],["^To (@?\\S+)$","发给 $1"]]}"##;
 
 const ASK_BINDING: &str = "__agyZhAsk";
 /// The bar calls `window.__agyBarPanes(json)` as soon as the set of conversations on screen
@@ -480,6 +482,7 @@ pub fn run(shared: SharedRef) {
                                     s.panes.remove(&id);
                                     s.pages.remove(&id);
                                     s.page_hidden.remove(&id);
+                                    s.page_ui.remove(&id);
                                 }
                                 if let Ok(mut c) = connected.lock() {
                                     c.remove(&id);
@@ -607,7 +610,7 @@ fn pane_ids(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect()
 }
 
-/// Handles `window.__agyZhAsk(...)` calls from translator v16 (e.g. Ctrl+Alt+E temporary English toggle).
+/// Handles `window.__agyZhAsk(...)` calls from the translator (e.g. Ctrl+Alt+E temporary English toggle).
 fn handle_ask_binding(origin_id: &str, payload: &str, shared: &SharedRef) {
     let Ok(v) = serde_json::from_str::<Value>(payload) else { return };
     if v["t"].as_str() == Some("english") {
@@ -673,7 +676,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
             page.send(
                 "Runtime.evaluate",
                 json!({
-                    "expression": "(() => { const p = window.__agyBar ? window.__agyBar.panes() : null; if (p) { p.seasonOk = !!(window.__agySeason && window.__agySeason.configured && window.__agySeason.configured()); p.hid = document.visibilityState === 'hidden'; } return p; })()",
+                    "expression": "(() => { const p = window.__agyBar ? window.__agyBar.panes() : null; if (p) { p.seasonOk = !!(window.__agySeason && window.__agySeason.configured && window.__agySeason.configured()); p.hid = document.visibilityState === 'hidden'; p.ui = (window.__agyI18n && window.__agyI18n.mode) || ''; } return p; })()",
                     "returnByValue": true
                 }),
             )?;
@@ -752,6 +755,11 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                         && let Ok(mut s) = shared.0.lock()
                     {
                         s.page_hidden.insert(id.to_string(), hid);
+                    }
+                    if let Some(ui) = r["ui"].as_str()
+                        && let Ok(mut s) = shared.0.lock()
+                    {
+                        s.set_page_ui(id, ui);
                     }
                     if r["seasonOk"] == false && season_applied.as_ref().is_some_and(SeasonTheme::is_active) {
                         season_applied = None;
@@ -863,7 +871,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
                 if let Some(old) = zh_old_script.take() {
                     page.send("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": old }))?;
                 }
-                // Translator v16 remembers original English strings in WeakMaps: updating with
+                // The translator remembers original English strings in WeakMaps: updating with
                 // empty dict/rules restores all translated text immediately before disconnecting.
                 page.send("Runtime.evaluate", json!({ "expression": disable_i18n_expr() }))?;
                 zh_pause_rev = pause_rev;
@@ -920,7 +928,7 @@ fn run_page(id: &str, url: &str, ws_url: &str, shared: &SharedRef) -> Result<(),
     }
 }
 
-/// Injects translator v16 with Swarm-specific exclude/allow/rules into `plugin://swarm--` iframes.
+/// Injects the translator with Swarm-specific exclude/allow/rules into `plugin://swarm--` iframes.
 fn run_swarm_frame(id: &str, ws_url: &str, shared: &SharedRef) -> Result<(), String> {
     let ws = connect_ws(ws_url, Duration::from_millis(300))?;
     let mut page = Page { ws, seq: 0 };
@@ -1086,6 +1094,9 @@ mod tests {
     fn swarm_i18n_opts_is_valid_json() {
         let v: Value = serde_json::from_str(SWARM_I18N_OPTS).expect("valid Swarm opts JSON");
         assert_eq!(v["noMissing"], true);
+        assert_eq!(v["frame"], true, "the Swarm panel is translated in full whatever the UI language is");
+        let main: Value = serde_json::from_str(MAIN_I18N_OPTS).expect("valid main-window opts JSON");
+        assert!(main.get("frame").is_none(), "main windows follow the UI language");
         assert!(v["exclude"].as_array().is_some_and(|a| !a.is_empty()));
         assert!(v["allow"].as_array().is_some_and(|a| !a.is_empty()));
         assert!(v["rules"].as_array().is_some_and(|a| a.len() == 2));

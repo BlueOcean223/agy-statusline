@@ -2137,10 +2137,39 @@
     };
   }
 
+  const isMac = /Mac/i.test(navigator.platform || navigator.userAgent);
+  const shortcutKey = isMac ? 'Ctrl+Option+E' : 'Ctrl+Alt+E';
+
+  // What the main windows' UI language leaves to the plugin (translator v17, following agy-zh-pack
+  // v2.0.41): 'fill' = official Chinese, 'none' = another language, 'full' or '' = English / unknown.
+  function zhSub(c, st) {
+    const m = c.ui_zh && st ? st.uiMode : '';
+    if (m === 'fill') return tr('界面已是官方中文，只补官方没翻的文字', 'Antigravity is in Chinese; only text it leaves in English is translated');
+    if (m === 'none') return tr('界面是别的语言，只翻译 Swarm 面板', 'Antigravity is in another language; only the Swarm panel is translated');
+    return tr('即时生效，不动对话内容与代码', 'Applies instantly without touching messages or code');
+  }
+
+  // Temporary English only exists while the UI is in English; an override left on can still be ended.
+  function renderEnToggle(c, st) {
+    const btn = $('btn-toggle-en');
+    const sub = $('toggle-en-sub');
+    const own = !!c.ui_zh && (st?.uiMode === 'fill' || st?.uiMode === 'none');
+    if (btn) {
+      btn.disabled = !c.ui_zh || !(st?.debug ?? true) || (own && !st?.zhPaused);
+      btn.textContent = st?.zhPaused ? tr('切回中文', 'Resume ZH') : tr('临时英文', 'Pause ZH');
+    }
+    if (sub) {
+      sub.textContent = own
+        ? tr('现在用不上：换语言请到 Antigravity「设置 → 外观 → 语言」', 'Not needed now: change the language in Antigravity Settings → Appearance → Language')
+        : tr(`快捷键 ${shortcutKey}，不改配置、刷新恢复中文`, `Shortcut ${shortcutKey}; keeps config, restores on reload`);
+    }
+  }
+
   // Sub-line under "Fill in with official translations" (following agy-zh-pack v2.0.38).
   function officialSub(c, st) {
     if (!c.ui_zh) return tr('要先打开「中文界面」', 'Turn on Chinese UI first');
     if (c.official_i18n === false) return tr('只用我们的词典', 'Uses our dictionary only');
+    if (st && (st.uiMode === 'fill' || st.uiMode === 'none')) return tr('只在英文界面下用得上', 'Only used while Antigravity is in English');
     const of = st && st.official;
     if (of && of.n) return tr(`用 Antigravity 自带的中文包补了 ${of.n} 条、${of.r} 种句式`, `${of.n} entries and ${of.r} patterns from the Chinese pack bundled with Antigravity`);
     if (of && of.err) return tr('这个版本的 Antigravity 没有官方中文包（2.42.0 起才有）', 'This Antigravity has no official Chinese pack (2.42.0 and later)');
@@ -2167,8 +2196,9 @@
     const autoSub = $('auto-update-summary');
     if (autoSub) autoSub.textContent = autoUpdateSub(patch, updateStatus);
     panelSettings.querySelector('.chip-cloud')?.classList.toggle('off', !patch.bar_enabled);
-    const enBtn = $('btn-toggle-en');
-    if (enBtn) enBtn.disabled = !patch.ui_zh || !(liveStatus?.debug ?? true);
+    renderEnToggle(patch, liveStatus);
+    const zhSubEl = $('zh-sub');
+    if (zhSubEl) zhSubEl.textContent = zhSub(patch, liveStatus);
     const offSw = $('cfg-official');
     if (offSw) offSw.disabled = !patch.ui_zh;
     const offSub = $('official-sub');
@@ -2192,8 +2222,6 @@
     const rlMode = c.relaunch_mode || 'never';
     const ctxVal = Number(c.context_limit_override) || 0;
     const isPresetCtx = CTX_PRESETS.some(([v]) => v === ctxVal);
-    const isMac = /Mac/i.test(navigator.platform || navigator.userAgent);
-    const shortcutKey = isMac ? 'Ctrl+Option+E' : 'Ctrl+Alt+E';
     const showMacLauncher = liveStatus?.relaunch?.launcher ? !!liveStatus.relaunch.launcher.supported : isMac;
 
     const ctxControlHtml = isPresetCtx
@@ -2300,14 +2328,14 @@
         <div class="item">
           <div class="item-info">
             <div class="item-title">${tr('中文界面（含 Swarm）', 'Antigravity Chinese UI (incl. Swarm)')} ${tipBtn('zh')}</div>
-            <div class="item-sub">${tr('即时生效，不动对话内容与代码', 'Applies instantly without touching messages or code')}</div>
+            <div class="item-sub" id="zh-sub">${zhSub(c, liveStatus)}</div>
           </div>
           <label class="m3-sw">
             <input id="cfg-zh" type="checkbox" ${c.ui_zh ? 'checked' : ''} />
             <span></span>
           </label>
         </div>
-        ${openTip === 'zh' ? `<div class="tip-drawer">${tr('将 Antigravity 主界面与 Swarm 面板文案实时译为中文，词典来源于 agy-zh-pack。打开或关闭均立刻生效，无需刷新窗口。', 'Translates Antigravity UI and Swarm panes into Simplified Chinese in real time using the agy-zh-pack dictionary. Takes effect immediately without reload.')}</div>` : ''}
+        ${openTip === 'zh' ? `<div class="tip-drawer">${tr('将 Antigravity 主界面与 Swarm 面板文案实时译为中文，词典来源于 agy-zh-pack。打开或关闭均立刻生效，无需刷新窗口。主窗口跟着 Antigravity 的界面语言走：英文界面整套翻译；官方中文界面只补官方没翻的（如斜杠命令和技能的说明）；别的语言不翻。Swarm 面板一直整套翻译。', 'Translates Antigravity UI and Swarm panes into Simplified Chinese in real time using the agy-zh-pack dictionary. Takes effect immediately without reload. Main windows follow the Antigravity UI language: everything is translated in English, only what is left in English (such as slash-command and skill descriptions) in the official Chinese UI, and nothing in other languages. The Swarm panel is always translated.')}</div>` : ''}
 
         <div class="item">
           <div class="item-info">
@@ -2319,14 +2347,14 @@
             <span></span>
           </label>
         </div>
-        ${openTip === 'official' ? `<div class="tip-drawer">${tr('Antigravity 2.42.0 起自带官方中文包（Google 的服务器开关还没打开，所以界面仍是英文）。我们词典没有的文字，用这个中文包补上；我们词典里有的照旧用我们的，功能名保留英文、单独出现的歧义词不翻，官方的“您”统一成“你”。中文包只从你电脑上的 Antigravity 读取，存在插件数据目录的 official-i18n.json，不上传、不分发；Antigravity 升级后自动重新读取。智能体写的内容（运行状态行、任务标题等）不套官方句式。只用于主窗口，Swarm 面板不用。', 'Antigravity 2.42.0 and later ship an official Chinese pack (Google has not switched it on, so the UI stays English). Text our dictionary does not cover is filled in from it; our dictionary always comes first, feature names stay English, and ambiguous single words stay untranslated. The pack is read only from Antigravity on this computer and cached in official-i18n.json in the plugin data folder; it is never uploaded or shared, and it is read again after Antigravity updates. Agent-written text (status line, task titles) is not changed by its patterns. Main windows only, not the Swarm panel.')}</div>` : ''}
+        ${openTip === 'official' ? `<div class="tip-drawer">${tr('Antigravity 2.42.0 起自带官方中文包，2.43.0 起分批开放官方中文界面。界面还是英文时，我们词典没有的文字，用这个中文包补上；我们词典里有的照旧用我们的，功能名保留英文、单独出现的歧义词不翻，官方的“您”统一成“你”。中文包只从你电脑上的 Antigravity 读取，存在插件数据目录的 official-i18n.json，不上传、不分发；Antigravity 升级后自动重新读取。智能体写的内容（运行状态行、任务标题等）不套官方句式。只用于主窗口，Swarm 面板不用。', 'Antigravity 2.42.0 and later ship an official Chinese pack; the official Chinese UI has been rolling out since 2.43.0. While the UI is in English, text our dictionary does not cover is filled in from it; our dictionary always comes first, feature names stay English, and ambiguous single words stay untranslated. The pack is read only from Antigravity on this computer and cached in official-i18n.json in the plugin data folder; it is never uploaded or shared, and it is read again after Antigravity updates. Agent-written text (status line, task titles) is not changed by its patterns. Main windows only, not the Swarm panel.')}</div>` : ''}
 
         <div class="item">
           <div class="item-info">
             <div class="item-title">${tr('临时切回英文', 'Temporarily pause Chinese UI')}</div>
-            <div class="item-sub">${tr(`快捷键 ${shortcutKey}，不改配置、刷新恢复中文`, `Shortcut ${shortcutKey}; keeps config, restores on reload`)}</div>
+            <div class="item-sub" id="toggle-en-sub"></div>
           </div>
-          <button id="btn-toggle-en" type="button" class="pill-btn" ${c.ui_zh ? '' : 'disabled'}>${liveStatus?.zhPaused ? tr('切回中文', 'Resume ZH') : tr('临时英文', 'Pause ZH')}</button>
+          <button id="btn-toggle-en" type="button" class="pill-btn" ${c.ui_zh ? '' : 'disabled'}></button>
         </div>
 
         <div class="item">
@@ -2505,6 +2533,7 @@
     });
     $('btn-sync-data')?.addEventListener('click', onSyncDataClick);
 
+    renderEnToggle(c, liveStatus);
     renderHealthBanner();
     renderMacLauncher();
     renderUpdateCenter();
@@ -2933,11 +2962,10 @@
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const j = await res.json();
       liveStatus = j;
-      if (enBtn) {
-        const zhOn = $('cfg-zh') ? $('cfg-zh').checked : !!j.uiZh;
-        enBtn.disabled = !zhOn || !j.debug;
-        enBtn.textContent = j.zhPaused ? tr('切回中文', 'Resume ZH') : tr('临时英文', 'Pause ZH');
-      }
+      const zhNow = { ui_zh: $('cfg-zh') ? $('cfg-zh').checked : !!j.uiZh };
+      renderEnToggle(zhNow, j);
+      const zhSubEl = $('zh-sub');
+      if (zhSubEl) zhSubEl.textContent = zhSub(zhNow, j);
       const offSub = $('official-sub');
       if (offSub) {
         offSub.textContent = officialSub({
