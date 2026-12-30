@@ -40,6 +40,9 @@
 //   - 菜单里的说明（v17，同上）：输入框里打 / 或 @ 弹出的菜单，搜索时应用把说明从匹配处前面截断（“…后半句”），匹配的字母单独包一层高亮，
 //     一句话拆成几个节点，整段匹配查不到。这时把几段拼起来（截断的按后半句找回整句）查出译文，写在说明元素的 data-agy-desc 上，
 //     用 CSS 的 ::before 盖在上面显示，原来的文字变透明。不动应用的文字节点，React 重画不受影响。菜单里的命令名不翻。
+//   - 插件市场（v18，跟随 agy-zh-pack v2.0.39）：市场译文是单独下载的词典，由 sidecar 垫在我们的词典下面一起交进来（见 ../src/updater.rs）。
+//     插件的技能说明有 1000 多字，整段长度上限从 1000 放宽到 1500。插件页左上角的路径 “Plugins / 插件名” 也翻：
+//     路径栏平时整个排除（里面有项目名、文件名），只有地址在 /customizations/ 下时放行。
 //
 // 被注入时以 (本函数)(词典, 规则, 选项) 的形式调用；再次调用只更新词典和规则并重新翻一遍。
 // 选项（v12，主要给插件框架用，比如 Antigravity 自带的 Swarm 面板；主窗口只传 noMissing）：
@@ -53,13 +56,14 @@ function agyI18n(DICT, RULES, OPTS) {
   // v8 加上自动化名称、Coordinator 名称、分支 / 仓库 / worktree 名、SSH 主机、插件标题、MCP 服务器名、语音名。
   // 这些名字碰巧和词典里的词一样（比如文件夹叫 Downloads、自动化叫 Review）时，也不能被翻译。
   // 技能和规则的列表行没有 data-testid，没法单独排除；它们的名字一般是小写或文件名，和词典（区分大小写、整段相同）撞上的机会很小。
+  const CRUMB = '[data-testid="breadcrumb-segment"]'; // 路径栏的一段；插件页里放行（见 crumbOk）
   const USER_NAMED = [
     '[data-testid="conversation-row-sidebar"] .truncate',
     '[data-testid="project-header"] .truncate',
     '[role="tree"]',
     '[data-testid="tab-file-tree-sidebar"]',
     '[data-testid="file-title-name"]',
-    '[data-testid="breadcrumb-segment"]',
+    CRUMB,
     '[data-testid="subagent-tab-header-title"]',
     '[data-testid="side-question-tab-header-title"]',
     '[data-testid="hover-card-title"]',
@@ -121,6 +125,7 @@ function agyI18n(DICT, RULES, OPTS) {
     'agent-message-bubble', 'queued-messages-card', 'pending-user-messages', 'voice-transcript-summary',
     'sidebar-agent-hover-card', 'hover-card-description', 'overview-decorator-row-detail', 'vcs-commit-message',
     'branch-pill-trigger',
+    'breadcrumb-segment', // 只在插件页里翻（v18）
   ].map((id) => `[data-testid="${id}"]`).join(',');
   // 助手回复（[data-quotable]）里的界面按钮：步骤摘要“Thought for 8s”“Worked for 1m”。
   // 回复整体被排除，这几个按钮单独放行（按钮里只有界面文字，没有回复正文）。
@@ -134,7 +139,7 @@ function agyI18n(DICT, RULES, OPTS) {
 
   // 改了本文件的逻辑就把版本号加 1：已打开的窗口会停掉旧翻译器、换成新的，不用刷新。
   // 版本号相同时只更新词典和规则。
-  const VERSION = 17;
+  const VERSION = 18;
   const existing = window.__agyI18n;
   // 选项（插件框架的排除 / 放行 / 专用规则）变了也要换成新的翻译器：旧的闭包里还是旧选项（v12）
   const OPTS_KEY = JSON.stringify(OPTS || null);
@@ -223,7 +228,7 @@ function agyI18n(DICT, RULES, OPTS) {
   let lastFb = false;
   const translate = (s) => {
     lastFb = false;
-    if (!s || s.length > 1000 || !HAS_LATIN.test(s)) return null; // 内置技能说明有 400~600 字
+    if (!s || s.length > 1500 || !HAS_LATIN.test(s)) return null; // 插件的技能说明最长 1138 字
     if (s.length > 200) { usedFb = false; const r = translateNow(s); lastFb = usedFb && r !== null; return r; }
     let r = memo.get(s);
     if (r === undefined) {
@@ -281,7 +286,9 @@ function agyI18n(DICT, RULES, OPTS) {
     if (missNew.length > 500) missNew.shift();
   };
 
-  const isExcluded = (el) => !el || (el.closest(EXCLUDE) !== null && el.closest(ALLOW) === null);
+  const onPluginPage = () => typeof location !== 'undefined' && /^\/customizations\//.test(location.pathname || '');
+  const crumbOk = (el) => onPluginPage() && el.closest(CRUMB) !== null;
+  const isExcluded = (el) => !el || (el.closest(EXCLUDE) !== null && el.closest(ALLOW) === null && !crumbOk(el));
   // 文字变化（流式输出时最密）用的版本：只记“在排除区域里”的元素，记 10 秒。
   // 只记“在”：记“不在”的话，元素被挪进回复里会翻错；记 10 秒：元素被挪出排除区域、可编辑状态被关掉时，最晚 10 秒后照常翻译。
   const excludedAt = new WeakMap(); // 元素 → 判断时间
@@ -291,7 +298,8 @@ function agyI18n(DICT, RULES, OPTS) {
     const t = excludedAt.get(el);
     if (t !== undefined && now - t < 10000) return true;
     const x = isExcluded(el);
-    if (x) excludedAt.set(el, now); else if (t !== undefined) excludedAt.delete(el);
+    if (x && el.closest(CRUMB) === null) excludedAt.set(el, now); // 路径栏放不放行看当前地址，不能记
+    else if (t !== undefined) excludedAt.delete(el);
     return x;
   };
   const isAttrExcluded = (el) => !el || el.closest(ATTR_EXCLUDE) !== null;
@@ -421,6 +429,7 @@ function agyI18n(DICT, RULES, OPTS) {
   };
   const walkAllowed = (root) => {
     for (const a of root.querySelectorAll(ALLOW)) walkTree(a);
+    if (onPluginPage()) for (const a of root.querySelectorAll(CRUMB)) walkTree(a);
     if (root.closest && root.closest(SCOPED_IN_EXCLUDED)) walkScopedOnly(root);
     else for (const a of root.querySelectorAll(SCOPED_IN_EXCLUDED)) walkScopedOnly(a);
   };
