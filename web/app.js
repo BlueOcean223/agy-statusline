@@ -701,7 +701,7 @@
             <span>AI Credits · ${Number(aiCredits).toLocaleString('en-US')}</span>
             <span class="tonal-tag ${badgeCls}" style="padding:1px 6px;font-size:10px">${badgeTxt}</span>
           </div>
-          <div class="banked-hint">${tr('超出模型配额后自动使用（可在 Antigravity「设置 → 模型」中开关）', 'Used after model quota is exhausted (toggle in Settings → Models)')}</div>
+          <div class="banked-hint">${tr('超出模型配额后自动使用（可在 Antigravity「设置 → 用量」中开关，2.42 及更早版本在模型设置页）', 'Used after model quota is exhausted (toggle in Settings → Usage; on the Models page in 2.42 and earlier)')}</div>
         </div>`;
     })() : '';
 
@@ -737,7 +737,7 @@
             <span class="tonal-tag ${badgeCls}" style="padding:1px 6px;font-size:10px">${badgeTxt}</span>
           </div>
           ${rows}
-          <div class="banked-hint">${tr('可在 Antigravity「设置 → 模型」中兑换，将 Gemini 额度恢复至 100%', 'Redeem in Antigravity Settings → Models to refill Gemini limits to 100%')}</div>
+          <div class="banked-hint">${tr('可在 Antigravity「设置 → 用量」中兑换（2.42 及更早版本在模型设置页），将 Gemini 额度恢复至 100%', 'Redeem in Antigravity Settings → Usage (the Models page in 2.42 and earlier) to refill Gemini limits to 100%')}</div>
         </div>`;
     })() : '';
 
